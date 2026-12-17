@@ -134,6 +134,7 @@ public:
 
     void createSelfStack();
     void createSelfStack(Param param1);
+    void createSelfStack(Param param1, Param param2);
     void runAsCall();
     static void clearStack(CellI& method);
 

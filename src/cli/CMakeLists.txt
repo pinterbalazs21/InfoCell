@@ -3,6 +3,26 @@ add_library(cli-lib STATIC
     App.h
     CellCommands.cc
     CellCommands.h
+    LoopCommands.cc
+    LoopCommands.h
+    LoopCompose.cc
+    LoopCompose.h
+    LoopCorrespondence.cc
+    LoopCorrespondence.h
+    LoopInduction.cc
+    LoopInduction.h
+    LoopDimensions.cc
+    LoopDimensions.h
+    LoopEmerge.cc
+    LoopEmerge.h
+    LoopFeatures.cc
+    LoopFeatures.h
+    LoopObjects.cc
+    LoopObjects.h
+    LoopRelational.cc
+    LoopRelational.h
+    LoopScript.cc
+    LoopScript.h
     SolverCommands.cc
     SolverCommands.h
 )

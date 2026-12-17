@@ -2602,6 +2602,123 @@ ConversionLib::ConversionLib(World& w, Ast::Scope& parentScope, const std::strin
     ConversionLibAst solverLibAst(w, m_conversionScope, conversionToolName, conversionToolAst, inputType, returnType);
 }
 
+class LoopLibAst : public AstHelper
+{
+public:
+    LoopLibAst(World& w, Ast::Scope& scope, CellI& setType, const ToolFinder::ElementTool* elementTool, CellI* constant) :
+        AstHelper(w)
+    {
+        Ast::Base& c       = constant ? static_cast<Ast::Base&>(_(*constant)) : static_cast<Ast::Base&>(p_("c"));
+        Ast::Base* element = &*var_("value");
+        Ast::Block& body   = block(var_("ret") = new_(_(setType), "constructor"));
+        if (elementTool && !elementTool->m_table.empty()) {
+            scope.add<Struct>("Table").members(member("map", tt_("std::Map", "keyType", _(std.Number), "valueType", _(std.Number))));
+            body.mergeFrom(var_("table") = new_(tt_("std::Map", "keyType", _(std.Number), "valueType", _(std.Number)), "constructor"));
+            for (auto& [key, value] : elementTool->m_table) {
+                body.mergeFrom(var_("table")("add")("key", _(*key))("value", _(*value)));
+            }
+            element = &var_("table")("getValue")("key", *var_("value"));
+        } else if (!elementTool || !elementTool->m_tool) {
+        } else if (!elementTool->m_constant) {
+            element = &call(*var_("value"), primitiveToolName(*elementTool->m_tool));
+        } else if (elementTool->m_constantFirst) {
+            element = &call(c, primitiveToolName(*elementTool->m_tool))(id.other, *var_("value"));
+        } else {
+            element = &call(*var_("value"), primitiveToolName(*elementTool->m_tool))(id.other, c);
+        }
+        body.mergeFrom(for_("value").in(p_("from"))(var_("ret")("add")("value", *element)));
+        body.mergeFrom(return_(*var_("ret")));
+        scope.add<Function>("loop")
+            .parameters(
+                parameter("from", _(setType)),
+                parameter("c", _(std.Number)))
+            .returnType(_(setType))
+            .instructions(body);
+    }
+};
+
+class LoopLib : public Library
+{
+public:
+    LoopLib(World& w, Ast::Scope& parentScope, CellI& setType, const ToolFinder::ElementTool* elementTool, CellI* constant) :
+        Library(w, parentScope, "setLoop"),
+        m_loopScope(parentScope.add<Ast::Scope>("setLoop"))
+    {
+        LoopLibAst loopLibAst(w, m_loopScope, setType, elementTool, constant);
+    }
+    Ast::Scope& m_loopScope;
+};
+
+std::vector<ToolFinder::ElementTool> ToolFinder::findElementTools(CellI& from, CellI& to)
+{
+    std::vector<ElementTool> found;
+    if (&from == &to) {
+        found.push_back({});
+    }
+    m_elementToolCapture = &found;
+    List results(w, std.Cell);
+    findConversionToolsByType(from, to, results);
+    m_elementToolCapture = nullptr;
+    return found;
+}
+
+CellI& ToolFinder::applyElementTool(const ElementTool& elementTool, CellI& value, CellI& constant)
+{
+    if (!elementTool.m_table.empty()) {
+        for (auto& [key, mapped] : elementTool.m_table) {
+            if (key == &value) {
+                return *mapped;
+            }
+        }
+        throw "Unknown key";
+    }
+    if (!elementTool.m_tool) {
+        return value;
+    }
+    CellI& tool = *new Object(w, *elementTool.m_tool);
+    tool.set(*elementTool.m_valueSlot, w.op.const_(value));
+    if (elementTool.m_constantSlot) {
+        tool.set(*elementTool.m_constantSlot, w.op.const_(constant));
+    }
+    tool.set(id.state, std.op.State.ready);
+    tool();
+    return tool[id.value];
+}
+
+Object& ToolFinder::compileSetLoop(CellI& setType, const ElementTool* elementTool, CellI* constant)
+{
+    Ast::Scope& rootScope = *new Ast::Scope(w, "toolFinder");
+    Compiler compiler(w);
+    LoopLib& loopLib = *new LoopLib(w, rootScope, setType, elementTool, constant);
+    loopLib.include(w.arcLib());
+    compiler.compile(loopLib);
+    return loopLib.getFunction("setLoop::loop");
+}
+
+Object& ToolFinder::runSetLoop(Object& loop, CellI& from, CellI& constant)
+{
+    loop.createSelfStack({ "from", from }, { "c", constant });
+    loop();
+    return static_cast<Object&>(loop[id.value]);
+}
+
+std::set<CellI*> ToolFinder::setValues(CellI& set)
+{
+    World& w = set.w;
+    std::set<CellI*> ret;
+    CellI& list = set[w.id.index].__type__()[w.id.members][w.id.list];
+    if (!list.has(w.id.first)) {
+        return ret;
+    }
+    for (CellI* node = &list[w.id.first];; node = &(*node)[w.id.next]) {
+        ret.insert(&(*node)[w.id.value][w.id.key]);
+        if (!node->has(w.id.next)) {
+            break;
+        }
+    }
+    return ret;
+}
+
 // ============================================================================
 void ToolFinder::createConversionToolFromBlueprint(CellI& from, CellI& to, ToolFinder::ConversionToolBlueprint& blueprint, List& results)
 {
@@ -2628,6 +2745,10 @@ void ToolFinder::createConversionToolFromBlueprint(CellI& from, CellI& to, ToolF
         CellI& tool = *toolPtr;
         tool();
         if (&tool[id.value] != &to) {
+            return;
+        }
+        if (m_elementToolCapture) {
+            m_elementToolCapture->push_back({ &blueprintTool, nullptr, false, &blueprintKey, nullptr });
             return;
         }
         std::string conversionToolName = fmt::format("conversionToolFor_{}", blueprintTool[id.name].label());
@@ -2718,6 +2839,14 @@ void ToolFinder::createConversionToolFromBlueprint(CellI& from, CellI& to, ToolF
         DEBUG(toolFinderConversion, " solved equation: {}  =>  {}  =>  {} = {}", solvedMissingSlotEquation.printAsValue(), missingSlotSolver.printAsValue(), unknownX.label(), solvedX.label());
         TRACE(toolFinderConversion, "unknownX.value = {}", solvedX.label());
 
+        if (m_elementToolCapture) {
+            ElementTool found { &blueprintTool, &solvedX, swappedParams, &blueprintKey, &missingSlotId };
+            if (&applyElementTool(found, from, solvedX) == &to) {
+                m_elementToolCapture->push_back(found);
+            }
+            continue;
+        }
+
         Ast::Scope rootScope(w, "toolFinder");
         Compiler compiler(w);
 
@@ -2780,109 +2909,68 @@ void ToolFinder::findConversionToolsByType(CellI& from, CellI& to, List& results
         ConversionToolBlueprint blueprint = it->second;
         //        std::cout << "  " << blueprint << '\n';
         // ConversionToolKey [from: Number, to: Number]: ConversionToolBlueprint [tool: Add, input: lhs]
-        createConversionToolFromBlueprint(from, to, blueprint, results);
+        try {
+            createConversionToolFromBlueprint(from, to, blueprint, results);
+        } catch (const char* e) {
+            DEBUG(toolFinderConversion, " {} skipped: {}", blueprint.m_tool->label(), e);
+        }
     }
 }
 
 // ============================================================================
 void ToolFinder::findConversionToolsByContainer(CellI& from, CellI& to, List& results)
 {
+    auto it = m_containerConversions.find({ &from, &to });
+    if (it != m_containerConversions.end()) {
+        results.add(w.ast.kvPair(*it->second, *it->second));
+    }
 }
 
 // ============================================================================
 void ToolFinder::findConversionToolsByContainer2(ToolFinder& localContext, CellI& examples, List& result)
 {
-    CellI& from = examples[id.first][id.value][id.key];
-    CellI& to   = examples[id.first][id.value][id.value];
-    std::map<CellI*, CellI*> others;
+    std::vector<std::pair<CellI*, CellI*>> pairs;
     for (CellI& exampleKV : examples) {
-        CellI& currentFrom = exampleKV[id.key];
-        if (&currentFrom == &from) {
-            continue;
+        pairs.push_back({ &exampleKV[id.key], &exampleKV[id.value] });
+    }
+    if (pairs.empty()) {
+        return;
+    }
+    CellI& from     = *pairs.front().first;
+    auto fromValues = setValues(from);
+    auto toValues   = setValues(*pairs.front().second);
+    if (fromValues.empty() || toValues.empty()) {
+        return;
+    }
+    std::vector<ElementTool> candidates;
+    for (CellI* toValue : toValues) {
+        for (const ElementTool& candidate : findElementTools(**fromValues.begin(), *toValue)) {
+            candidates.push_back(candidate);
         }
-        CellI& currentTo = exampleKV[id.value];
-        others[&currentFrom] = &currentTo;
     }
-
-    Object& fromX = *new Object(w, std.Number, "fromX");
-    Object& toX = *new Object(w, std.Number, "toX");
-
-    Ast::Base& astFrom = w.ast.equal(w.ast.call(w.ast._(from), "contains")(id.value, w.ast.unknown_(fromX)), w.ast.true_());
-    Ast::Base& astTo   = w.ast.equal(w.ast.call(w.ast._(to), "contains")(id.value, w.ast.unknown_(toX)), w.ast.true_());
-    Compiler compiler(w);
-    auto& promptFrom = compiler.compileAsPrompt(astFrom);
-    auto& promptTo   = compiler.compileAsPrompt(astTo);
-
-    auto buildersFromPtr = localContext.findBuildersForDescription(promptFrom, DescriptionKind::knowledge);
-    if (!buildersFromPtr) {
-        return;
-    }
-    auto buildersToPtr = localContext.findBuildersForDescription(promptTo, DescriptionKind::knowledge);
-    if (!buildersToPtr) {
-        return;
-    }
-    std::set<CellI*> setValuesFrom;
-    for (CellI& builderFrom : *buildersFromPtr) {
-        CellI& valueFrom = builderFrom[id.last][id.value][id.value];
-        setValuesFrom.insert(&valueFrom);
-    }
-    std::set<CellI*> setValuesTo;
-    for (CellI& builderTo : *buildersToPtr) {
-        CellI& valueTo = builderTo[id.last][id.value][id.value];
-        setValuesTo.insert(&valueTo);
-    }
-    std::vector<CellI*> toCheck;
-    if (setValuesFrom == setValuesTo) {
-        DEBUG(toolFinderConversion, "hypothesis {} == {}", from.label(), to.label());
-        // check this hypothesis on the examples
-        for (auto otherPair : others) {
-            CellI& otherFrom  = *otherPair.first;
-            CellI& otherTo    = *otherPair.second;
-            Object& fromX     = *new Object(w, std.Number, "fromX");
-            Ast::Base& astFor =
-                w.ast.for_(w.ast.unknown_(fromX)).in(w.ast.equal(w.ast.call(w.ast._(otherFrom), "contains")(id.value, w.ast.unknown_(fromX)), w.ast.true_()))(
-                    w.ast.equal(w.ast.call(w.ast._(otherTo), "contains")(id.value, w.ast.unknown_(fromX)), w.ast.true_()));
-
-            auto& promptToTest = compiler.compileAsPrompt(astFor);
-//            spdlog::get("toolFinderGraphviz")->set_level(spdlog::level::trace);
-            auto buildersPtr = localContext.findBuildersForDescription(promptToTest, DescriptionKind::knowledge);
-            if (buildersPtr->empty()) {
+    for (const ElementTool& candidate : candidates) {
+        bool fits = true;
+        for (auto& [pairFrom, pairTo] : pairs) {
+            std::set<CellI*> mapped;
+            for (CellI* value : setValues(*pairFrom)) {
+                mapped.insert(&applyElementTool(candidate, *value, candidate.m_constant ? *candidate.m_constant : *value));
+            }
+            if (mapped != setValues(*pairTo)) {
+                fits = false;
                 break;
             }
-            DEBUG(toolFinderConversion, "examples {} == {}", otherFrom.label(), otherTo.label());
-            std::cout << "";
         }
-
-        // hypothesis is ok
-        Ast::Base& astFor = w.ast.for_(w.ast.unknown_(fromX)).in(w.ast.equal(w.ast.call(w.ast._(from), "contains")(id.value, w.ast.unknown_(fromX)), w.ast.true_()))(
-            w.ast.equal(w.ast.call(w.ast._(to), "contains")(id.value, w.ast.unknown_(fromX)), w.ast.true_()));
-        auto& promptToTest = compiler.compileAsPrompt(astFor);
-        // spdlog::get("toolFinderGraphviz")->set_level(spdlog::level::trace);
-        auto buildersPtr = findBuildersForDescription(promptToTest, DescriptionKind::consequence);
-        std::cout << "";
-
-    } else {
-        for (CellI* fromValuePtr : setValuesFrom) {
-            CellI& fromValue = *fromValuePtr;
-            for (CellI* toValuePtr : setValuesTo) {
-                CellI& toValue = *toValuePtr;
-                DEBUG(toolFinderConversion, " from: {}  =>  {}", fromValue.label(), toValue.label());
-                CellI& conversionTools = findConversionTools(fromValue, toValue);
-                std::cout << "";
-            }
+        if (!fits) {
+            continue;
         }
+        DEBUG(toolFinderConversion, "for value in from: to.add({}) holds on {} examples", candidate.m_tool ? candidate.m_tool->label() : "value", pairs.size());
+        Object& loop = compileSetLoop(from.__type__(), &candidate, candidate.m_constant);
+        for (auto& [pairFrom, pairTo] : pairs) {
+            m_containerConversions[{ pairFrom, pairTo }] = &loop;
+        }
+        result.add(w.ast.kvPair(loop, loop));
+        return;
     }
-
-    for (CellI& builderFrom : *buildersFromPtr) {
-        CellI& valueFrom = builderFrom[id.last][id.value][id.value];
-        for (CellI& builderTo : *buildersToPtr) {
-            CellI& valueTo = builderTo[id.last][id.value][id.value];
-            DEBUG(toolFinderConversion, " from: {}  =>  {}", valueFrom.label(), valueTo.label());
-            std::cout << "";
-        }
-    }
-
-    std::cout << "";
 }
 
 // ============================================================================

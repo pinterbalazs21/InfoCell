@@ -1,0 +1,327 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>InfoCell — Unsolved ARC-2 Dev Notion Visualizer</title>
+<style>
+  :root {
+    --bg: #0f1117; --panel: #171b24; --border: #2a3140; --text: #e6edf3;
+    --muted: #8b949e; --accent: #58a6ff; --ok: #3fb950; --warn: #d29922; --err: #f85149;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); display: flex; height: 100vh; overflow: hidden; }
+  #sidebar { width: 250px; background: var(--panel); border-right: 1px solid var(--border); display: flex; flex-direction: column; }
+  #sidebar header { padding: 12px; border-bottom: 1px solid var(--border); }
+  #sidebar h1 { margin: 0 0 6px; font-size: 14px; font-weight: 600; }
+  #stats { font-size: 12px; color: var(--muted); }
+  #controls { padding: 8px 12px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 6px; }
+  #controls input, #controls select { background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px; font-size: 12px; }
+  #taskList { flex: 1; overflow-y: auto; }
+  .task-item { padding: 7px 12px; cursor: pointer; display: flex; align-items: center; justify-content: space-between; font-family: ui-monospace, Consolas, monospace; font-size: 12px; border-bottom: 1px solid #1e2430; }
+  .task-item:hover { background: #1f2633; }
+  .task-item.active { background: #1f3352; border-left: 3px solid var(--accent); padding-left: 9px; }
+  .badge { font-size: 10px; padding: 1px 6px; border-radius: 99px; font-family: sans-serif; }
+  .b-none { background: #262c38; color: var(--muted); }
+  .b-wrong { background: #3d1d20; color: var(--err); }
+  .b-abstain { background: #382c16; color: var(--warn); }
+  .done-dot { color: var(--ok); margin-right: 5px; font-weight: bold; }
+
+  #main { flex: 1; display: flex; flex-direction: column; overflow: hidden; }
+  #topbar { padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  #taskTitle { font-family: ui-monospace, Consolas, monospace; font-size: 16px; font-weight: 600; }
+  .btn { background: #212836; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px 10px; font-size: 12px; cursor: pointer; }
+  .btn:hover { border-color: var(--accent); }
+  .btn.primary { background: #1f6feb; border-color: #388bfd; font-weight: 600; }
+  .btn.active { background: #264166; border-color: var(--accent); }
+
+  #canvasArea { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 18px; }
+  .section-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin-bottom: 6px; }
+  .pairs { display: flex; flex-wrap: wrap; gap: 18px; }
+  .pair-card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px; display: flex; align-items: center; gap: 12px; }
+  .grid-wrap { display: flex; flex-direction: column; align-items: center; gap: 4px; }
+  .grid-meta { font-size: 11px; color: var(--muted); font-family: ui-monospace, Consolas, monospace; }
+  .arrow { font-size: 20px; color: var(--muted); }
+  canvas.arc { image-rendering: pixelated; border: 1px solid #394254; background: #000; }
+
+  #notionBar { background: var(--panel); border-top: 1px solid var(--border); padding: 12px 16px; display: flex; flex-direction: column; gap: 8px; }
+  #pills { display: flex; flex-wrap: wrap; gap: 6px; }
+  .pill { font-size: 11px; padding: 3px 9px; border-radius: 99px; border: 1px solid var(--border); background: var(--bg); color: var(--muted); cursor: pointer; user-select: none; }
+  .pill.on { background: #1d3557; border-color: var(--accent); color: #fff; }
+  #inputRow { display: flex; gap: 10px; align-items: stretch; }
+  #notionInput { flex: 1; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 13px; resize: none; height: 54px; font-family: inherit; }
+  #notionInput:focus { outline: none; border-color: var(--accent); }
+  #saveStatus { font-size: 11px; color: var(--ok); min-width: 70px; text-align: right; }
+</style>
+</head>
+<body>
+  <aside id="sidebar">
+    <header>
+      <h1>ARC-2 Dev Unsolved</h1>
+      <div id="stats">Loading…</div>
+    </header>
+    <div id="controls">
+      <input id="search" placeholder="Filter task id…">
+      <select id="filter">
+        <option value="all">All unsolved</option>
+        <option value="todo">Unannotated only</option>
+        <option value="done">Annotated only</option>
+        <option value="none">Empty pool (none)</option>
+        <option value="wrong">Wrong predictions</option>
+      </select>
+    </div>
+    <div id="taskList"></div>
+  </aside>
+
+  <main id="main">
+    <div id="topbar">
+      <div style="display:flex;align-items:center;gap:10px;">
+        <span id="taskTitle">—</span>
+        <span id="taskBadge" class="badge b-none"></span>
+        <span id="solverProg" style="font-size:11px;color:var(--muted);max-width:460px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;">
+        <button id="btnDiff" class="btn">Highlight Diff</button>
+        <button id="btnTestOut" class="btn">Show Dev Test Output</button>
+        <button id="btnPrev" class="btn">← Prev</button>
+        <button id="btnNext" class="btn">Next →</button>
+      </div>
+    </div>
+
+    <div id="canvasArea"></div>
+
+    <div id="notionBar">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <div id="pills"></div>
+        <span id="saveStatus"></span>
+      </div>
+      <div id="inputRow">
+        <textarea id="notionInput" placeholder="Top-down dense notion (e.g. 'Legend maps shape -> dir; slide each shape until wall'). Ctrl+Enter to save, Ctrl+Shift+Enter for Save & Next."></textarea>
+        <div style="display:flex;flex-direction:column;gap:6px;">
+          <button id="btnSave" class="btn">Save</button>
+          <button id="btnSaveNext" class="btn primary">Save & Next</button>
+        </div>
+      </div>
+    </div>
+  </main>
+
+<script>
+const COLORS = [
+  "#000000", "#0074D9", "#FF4136", "#2ECC40", "#FFDC00",
+  "#AAAAAA", "#F012BE", "#FF851B", "#7FDBFF", "#870C25"
+];
+const ASPECTS = [
+  "Constraint / Packing", "Legend / Key", "Hierarchy / Panels",
+  "Multi-step / Memory", "Physics / Ray / Path", "Symmetry / Orbit",
+  "Negative Space", "Counting / Repeat"
+];
+
+let allTasks = [];
+let filtered = [];
+let curIdx = 0;
+let curData = null;
+let highlightDiff = false;
+let showTestOut = false;
+let selectedAspects = new Set();
+
+const pillsEl = document.getElementById("pills");
+ASPECTS.forEach(a => {
+  const el = document.createElement("span");
+  el.className = "pill";
+  el.textContent = a;
+  el.onclick = () => {
+    if (selectedAspects.has(a)) selectedAspects.delete(a); else selectedAspects.add(a);
+    el.classList.toggle("on", selectedAspects.has(a));
+  };
+  pillsEl.appendChild(el);
+});
+
+function syncPills() {
+  [...pillsEl.children].forEach(el => {
+    el.classList.toggle("on", selectedAspects.has(el.textContent));
+  });
+}
+
+function drawGrid(grid, otherGrid) {
+  const h = grid.length, w = grid[0].length;
+  const maxPx = 220;
+  const cell = Math.max(8, Math.min(24, Math.floor(maxPx / Math.max(h, w))));
+  const c = document.createElement("canvas");
+  c.className = "arc";
+  c.width = w * cell;
+  c.height = h * cell;
+  const ctx = c.getContext("2d");
+  const sameDim = otherGrid && otherGrid.length === h && otherGrid[0].length === w;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      ctx.fillStyle = COLORS[grid[y][x]] || "#000";
+      ctx.fillRect(x * cell, y * cell, cell, cell);
+      if (highlightDiff && sameDim) {
+        const changed = grid[y][x] !== otherGrid[y][x];
+        if (!changed) {
+          ctx.fillStyle = "rgba(0,0,0,0.58)";
+          ctx.fillRect(x * cell, y * cell, cell, cell);
+        } else {
+          ctx.strokeStyle = "#ffffff";
+          ctx.lineWidth = 1.5;
+          ctx.strokeRect(x * cell + 1, y * cell + 1, cell - 2, cell - 2);
+        }
+      }
+      ctx.strokeStyle = "#222733";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(x * cell + 0.5, y * cell + 0.5, cell - 1, cell - 1);
+    }
+  }
+  const wrap = document.createElement("div");
+  wrap.className = "grid-wrap";
+  wrap.appendChild(c);
+  const meta = document.createElement("div");
+  meta.className = "grid-meta";
+  meta.textContent = `${w}×${h}`;
+  wrap.appendChild(meta);
+  return wrap;
+}
+
+function renderTask() {
+  if (!curData) return;
+  document.getElementById("taskTitle").textContent = curData.task;
+  const b = document.getElementById("taskBadge");
+  b.textContent = curData.meta.status;
+  b.className = "badge b-" + curData.meta.status;
+  document.getElementById("solverProg").textContent = curData.meta.program ? ("solver: " + curData.meta.program) : "";
+
+  const area = document.getElementById("canvasArea");
+  area.innerHTML = "";
+
+  const trSec = document.createElement("div");
+  trSec.innerHTML = `<div class="section-label">Training Pairs (${curData.train.length})</div>`;
+  const trRow = document.createElement("div");
+  trRow.className = "pairs";
+  curData.train.forEach(p => {
+    const card = document.createElement("div");
+    card.className = "pair-card";
+    card.appendChild(drawGrid(p.input, p.output));
+    const arr = document.createElement("div");
+    arr.className = "arrow";
+    arr.textContent = "→";
+    card.appendChild(arr);
+    card.appendChild(drawGrid(p.output, p.input));
+    trRow.appendChild(card);
+  });
+  trSec.appendChild(trRow);
+  area.appendChild(trSec);
+
+  const teSec = document.createElement("div");
+  teSec.innerHTML = `<div class="section-label">Dev Test (${curData.test.length})</div>`;
+  const teRow = document.createElement("div");
+  teRow.className = "pairs";
+  curData.test.forEach(p => {
+    const card = document.createElement("div");
+    card.className = "pair-card";
+    card.appendChild(drawGrid(p.input, showTestOut ? p.output : null));
+    if (showTestOut && p.output) {
+      const arr = document.createElement("div");
+      arr.className = "arrow";
+      arr.textContent = "→";
+      card.appendChild(arr);
+      card.appendChild(drawGrid(p.output, p.input));
+    }
+    teRow.appendChild(card);
+  });
+  teSec.appendChild(teRow);
+  area.appendChild(teSec);
+}
+
+function renderList() {
+  const q = document.getElementById("search").value.trim().toLowerCase();
+  const f = document.getElementById("filter").value;
+  filtered = allTasks.filter(t => {
+    if (q && !t.task.toLowerCase().includes(q) && !t.notion.toLowerCase().includes(q)) return false;
+    if (f === "todo" && t.notion) return false;
+    if (f === "done" && !t.notion) return false;
+    if (f === "none" && t.status !== "none") return false;
+    if (f === "wrong" && t.status !== "wrong") return false;
+    return true;
+  });
+  const annotated = allTasks.filter(t => t.notion).length;
+  document.getElementById("stats").textContent = `${annotated} / ${allTasks.length} annotated · showing ${filtered.length}`;
+  const list = document.getElementById("taskList");
+  list.innerHTML = "";
+  filtered.forEach((t, idx) => {
+    const row = document.createElement("div");
+    row.className = "task-item" + (curData && curData.task === t.task ? " active" : "");
+    row.innerHTML = `<span>${t.notion ? '<span class="done-dot">✓</span>' : ''}${t.task}</span><span class="badge b-${t.status}">${t.status}</span>`;
+    row.onclick = () => selectIndex(idx);
+    list.appendChild(row);
+  });
+}
+
+async function selectIndex(idx) {
+  if (!filtered.length) return;
+  curIdx = Math.max(0, Math.min(filtered.length - 1, idx));
+  const tid = filtered[curIdx].task;
+  const res = await fetch(`/api/task/${tid}`);
+  curData = await res.json();
+  document.getElementById("notionInput").value = curData.notion || "";
+  selectedAspects = new Set(curData.aspects || []);
+  syncPills();
+  document.getElementById("saveStatus").textContent = "";
+  renderList();
+  renderTask();
+  document.getElementById("notionInput").focus();
+}
+
+async function saveCurrent(advance) {
+  if (!curData) return;
+  const notion = document.getElementById("notionInput").value.trim();
+  const aspects = [...selectedAspects];
+  await fetch("/api/notion", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ task: curData.task, notion, aspects })
+  });
+  const entry = allTasks.find(t => t.task === curData.task);
+  if (entry) { entry.notion = notion; entry.aspects = aspects; }
+  document.getElementById("saveStatus").textContent = "Saved ✓";
+  renderList();
+  if (advance && curIdx + 1 < filtered.length) {
+    selectIndex(curIdx + 1);
+  }
+}
+
+document.getElementById("btnDiff").onclick = (e) => {
+  highlightDiff = !highlightDiff;
+  e.target.classList.toggle("active", highlightDiff);
+  renderTask();
+};
+document.getElementById("btnTestOut").onclick = (e) => {
+  showTestOut = !showTestOut;
+  e.target.classList.toggle("active", showTestOut);
+  renderTask();
+};
+document.getElementById("btnPrev").onclick = () => selectIndex(curIdx - 1);
+document.getElementById("btnNext").onclick = () => selectIndex(curIdx + 1);
+document.getElementById("btnSave").onclick = () => saveCurrent(false);
+document.getElementById("btnSaveNext").onclick = () => saveCurrent(true);
+document.getElementById("search").oninput = renderList;
+document.getElementById("filter").onchange = () => { renderList(); selectIndex(0); };
+
+document.addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+    e.preventDefault();
+    saveCurrent(e.shiftKey);
+  } else if (document.activeElement.id !== "notionInput" && document.activeElement.id !== "search") {
+    if (e.key === "ArrowRight") selectIndex(curIdx + 1);
+    if (e.key === "ArrowLeft") selectIndex(curIdx - 1);
+  }
+});
+
+(async () => {
+  const res = await fetch("/api/tasks");
+  const data = await res.json();
+  allTasks = data.tasks;
+  renderList();
+  if (filtered.length) selectIndex(0);
+})();
+</script>
+</body>
+</html>

@@ -68,6 +68,7 @@ public:
     ProgramSearch();
 
     std::vector<Candidate> search(const std::vector<Pair>& train) const;
+    static std::vector<Candidate> structural(const std::vector<Pair>& train);
     static std::vector<std::pair<std::string, G>> attempts(const std::vector<Candidate>& ranked, const G& testInput, size_t maxAttempts = 2);
     std::vector<std::pair<std::string, double>> families() const;
 

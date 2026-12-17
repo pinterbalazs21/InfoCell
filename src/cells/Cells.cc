@@ -334,6 +334,13 @@ void Object::createSelfStack(Param param1)
     setFnParam(*this, param1);
 }
 
+void Object::createSelfStack(Param param1, Param param2)
+{
+    createSelfStack();
+    setFnParam(*this, param1);
+    setFnParam(*this, param2);
+}
+
 void Object::runAsCall()
 {
     Object& method = static_cast<Object&>(get(w.id.method));

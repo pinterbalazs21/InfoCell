@@ -436,6 +436,9 @@ void OpActivator::activateOpDivide()
     } else if (m_currentState == &state.activateRhs) {
         int lhs = static_cast<Number&>(self[w.id.lhs][w.id.value]).value();
         int rhs = static_cast<Number&>(self[w.id.rhs][w.id.value]).value();
+        if (rhs == 0) {
+            throw "Division by zero";
+        }
 
         self.set(w.id.value, w.pools.numbers.get(lhs / rhs));
         self.set(w.id.state, state.ready);

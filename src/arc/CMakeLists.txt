@@ -10,6 +10,8 @@ add_library(arc-lib STATIC
     EdgeDetector.h
     Grid.cc
     Grid.h
+    Notions.cc
+    Notions.h
     Observers.cc
     Observers.h
     ObjectRules.cc

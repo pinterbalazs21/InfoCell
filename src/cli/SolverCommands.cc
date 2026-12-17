@@ -17,12 +17,15 @@
 #include <CLI/CLI.hpp>
 #include <nlohmann/json.hpp>
 
+#include "arc/Notions.h"
 #include "arc/ObjectRules.h"
 #include "arc/Perception.h"
 #include "arc/ProgramSearch.h"
 #include "arc/Task.h"
 #include "Config.h"
 #include "grammar/PatternInduction.h"
+#include "cells/World.h"
+#include "util/Log.h"
 
 namespace fs = std::filesystem;
 
@@ -439,6 +442,16 @@ void addSolverCommands(CLI::App& app)
 
     auto vocabulary = app.add_subcommand("vocabulary", "Print the solver's perception vocabulary as JSON");
     vocabulary->callback([]() { printVocabulary(); });
+
+    static std::string notionsPath = (fs::path(INFOCELL_ARC1_DATA_PATH) / "training").string();
+    static std::vector<std::string> notionsTasks;
+    auto notions = app.add_subcommand("notions", "Run the notions derived as cell programs on training tasks and check them against a C++ reference, as JSON");
+    notions->add_option("-p,--path", notionsPath, "Folder of training task files")->capture_default_str();
+    notions->add_option("-i,--task-id", notionsTasks, "Task ids")->required();
+    notions->callback([]() {
+        cells::World w([]() { spdlog::apply_all([](std::shared_ptr<spdlog::logger> l) { l->set_level(spdlog::level::off); }); });
+        std::cout << arc::deriveNotions(w, notionsPath, notionsTasks).dump(1) << std::endl;
+    });
 }
 
 } // namespace cli

@@ -12,6 +12,7 @@ namespace arc {
 namespace search {
 
 std::vector<Learner> objectRuleLearners();
+std::vector<Learner> objectSelectionLearners();
 
 std::vector<std::string> conceptsIn(const std::string& description);
 size_t loadConceptPrior(const std::map<std::string, int>& counts);

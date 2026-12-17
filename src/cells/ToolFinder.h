@@ -1,4 +1,5 @@
 #pragma once
+#include <set>
 #include <stack>
 #include <memory>
 
@@ -70,8 +71,24 @@ public:
         CellI* m_slotId;
     };
 
+    struct ElementTool
+    {
+        CellI* m_tool         = nullptr;
+        CellI* m_constant     = nullptr;
+        bool m_constantFirst  = false;
+        CellI* m_valueSlot    = nullptr;
+        CellI* m_constantSlot = nullptr;
+        std::vector<std::pair<CellI*, CellI*>> m_table;
+    };
+
 public:
     ToolFinder(World& w);
+
+    std::vector<ElementTool> findElementTools(CellI& from, CellI& to);
+    CellI& applyElementTool(const ElementTool& tool, CellI& value, CellI& constant);
+    Object& compileSetLoop(CellI& setType, const ElementTool* elementTool, CellI* constant);
+    Object& runSetLoop(Object& loop, CellI& from, CellI& constant);
+    static std::set<CellI*> setValues(CellI& set);
 
     void mergeTo(ToolFinder& target);
     List& serializeEffect(CellI& effect);
@@ -272,6 +289,8 @@ protected:
     std::unique_ptr<Node> m_knowledgeRootNode;
     List m_tools;
     std::multimap<ConversionToolKey, ConversionToolBlueprint> m_conversionTools;
+    std::map<std::pair<CellI*, CellI*>, CellI*> m_containerConversions;
+    std::vector<ElementTool>* m_elementToolCapture = nullptr;
 };
 
 std::ostream& operator<<(std::ostream& os, const ToolFinder::DescriptionKind& descriptionKind);

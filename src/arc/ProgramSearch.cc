@@ -2492,13 +2492,13 @@ ProgramSearch::ProgramSearch()
     for (auto&& l : objectRuleLearners()) m_learners.push_back(std::move(l));
 }
 
-std::vector<Candidate> ProgramSearch::search(const std::vector<Pair>& train) const
+static std::vector<Candidate> direct(const std::vector<Pair>& train, const std::vector<Learner>& learners)
 {
     std::vector<Candidate> ret;
     if (train.empty()) {
         return ret;
     }
-    for (const Learner& learner : m_learners) {
+    for (const Learner& learner : learners) {
         std::optional<Predictor> predictor;
         std::string name     = learner.name;
         double complexity    = learner.complexity;
@@ -2537,6 +2537,25 @@ std::vector<Candidate> ProgramSearch::search(const std::vector<Pair>& train) con
         }
         ret.push_back({ name, complexity, generalizes, *predictor });
     }
+    return ret;
+}
+
+std::vector<Candidate> ProgramSearch::structural(const std::vector<Pair>& train)
+{
+    static const auto learners = [] {
+        auto ret = structuralLearners();
+        for (auto make : { cropLearners, symmetryCompletionLearners, gravityLearners, periodicLearners,
+                           objectGravityLearners, magnetLearners, variableScaleLearners, objectSelectionLearners })
+            for (auto& l : make()) ret.push_back(std::move(l));
+        return ret;
+    }();
+    return direct(train, learners);
+}
+
+std::vector<Candidate> ProgramSearch::search(const std::vector<Pair>& train) const
+{
+    auto ret = direct(train, m_learners);
+    if (train.empty()) return ret;
     for (const auto& [firstName, first] : firstSteps()) {
         std::vector<Pair> stepped;
         bool changes = false, ok = true;

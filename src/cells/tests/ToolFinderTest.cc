@@ -1,4 +1,5 @@
-﻿#include "cells/tests/CellTestBase.h"
+﻿#include <algorithm>
+#include "cells/tests/CellTestBase.h"
 #include "cells/ToolFinder.h"
 #include "util/Panic.h"
 
@@ -25,8 +26,9 @@ public:
     {
     }
 
-    void testPatternContinuation(std::vector<CellI*> items)
+    std::vector<CellI*> testPatternContinuation(std::vector<CellI*> items)
     {
+        std::vector<CellI*> continuations;
         auto& toolFinder = w.stdLib().toolFinder();
         TrieMap origResults1(w, w.std.Cell, w.std.Cell);
         TrieMap origResults2(w, w.std.Cell, w.std.Cell);
@@ -52,19 +54,21 @@ public:
             results1Ptr = results2Ptr;
             results2Ptr = &results1;
         }
-        if (origResults1.empty()) {
+        TrieMap& finalResults = *results1Ptr;
+        if (finalResults.empty()) {
             std::cout << "Pattern: ";
             for (auto* cell : items) {
                 std::cout << cell->label() << " ";
             }
             std::cout << " ... no result";
         }
-        for (CellI& conversionToolKV : origResults1) {
+        for (CellI& conversionToolKV : finalResults) {
             auto& conversionToolFn = static_cast<Object&>(conversionToolKV[id.value]);
 //            printAs.value(conversionToolFn);
             conversionToolFn.createSelfStack({ "from", *items[items.size() - 1] });
             conversionToolFn();
             CellI& result = conversionToolFn[id.value];
+            continuations.push_back(&result);
             std::cout << "Pattern: ";
             for (auto* cell : items) {
                 std::cout << cell->label() << " ";
@@ -76,6 +80,7 @@ public:
             }
             std::cout << std::endl;
         }
+        return continuations;
     }
 
     struct SetPairsHelper : public AstHelper
@@ -419,13 +424,10 @@ TEST_F(ToolFinderTest, FindConversionToolsFrom_set_To_set_equal)
     EXPECT_EQ(&conversionTools[id.size], &_1_);
     for (CellI& conversionToolKV : conversionTools) {
         Object& conversionToolFn = static_cast<Object&>(conversionToolKV[id.value]);
-        conversionToolFn.createSelfStack({ "exampleFrom1", exampleFrom1 });
+        conversionToolFn.createSelfStack({ "from", testFrom1 });
         conversionToolFn();
         CellI& result = conversionToolFn[id.value];
-        if (&result != &exampleTo1) {
-            printAs.value(conversionToolFn);
-        }
-        EXPECT_EQ(&result, &exampleTo1);
+        EXPECT_EQ(ToolFinder::setValues(result), ToolFinder::setValues(testTo1));
     }
 }
 
@@ -493,15 +495,25 @@ TEST_F(ToolFinderTest, FindConversionToolsFrom_set_To_set_plus_one)
     EXPECT_EQ(&conversionTools[id.size], &_1_);
     for (CellI& conversionToolKV : conversionTools) {
         Object& conversionToolFn = static_cast<Object&>(conversionToolKV[id.value]);
-        conversionToolFn.createSelfStack({ "exampleFrom1", exampleFrom1 });
+        conversionToolFn.createSelfStack({ "from", testFrom1 });
         conversionToolFn();
         CellI& result = conversionToolFn[id.value];
-        if (&result != &exampleTo1) {
-            printAs.value(conversionToolFn);
-        }
-        EXPECT_EQ(&result, &exampleTo1);
+        EXPECT_EQ(ToolFinder::setValues(result), ToolFinder::setValues(testTo1));
     }
     std::cout << "";
+}
+
+TEST_F(ToolFinderTest, SetLoopWithKnowledgeTable)
+{
+    Set& from = *new Set(w, w.std.Number, "from");
+    from.add(_1_);
+    from.add(_3_);
+    ToolFinder::ElementTool table;
+    table.m_table = { { &_1_, &_2_ }, { &_3_, &_5_ } };
+    auto& toolFinder = w.stdLib().toolFinder();
+    Object& loop     = toolFinder.compileSetLoop(from.__type__(), &table, nullptr);
+    Object& result   = toolFinder.runSetLoop(loop, from, _0_);
+    EXPECT_EQ(ToolFinder::setValues(result), (std::set<CellI*> { &_2_, &_5_ }));
 }
 
 TEST_F(ToolFinderTest, FindConversionToolsFrom_2_To_4_)
@@ -571,13 +583,15 @@ TEST_F(ToolFinderTest, FindPatternContinuations)
     spdlog::get("toolFinderExplore")->set_level(spdlog::level::off);
     spdlog::get("toolFinderGraphviz")->set_level(spdlog::level::off);
 
-    testPatternContinuation({ &_1_, &_2_, &_3_ });
-    testPatternContinuation({ &_1_, &_2_, &_4_ });
-    testPatternContinuation({ &_8_, &_4_, &_2_ });
-    testPatternContinuation({ &_1_, &_3_, &_9_ });
-    testPatternContinuation({ &_1_, &_3_, &_5_ });
-    testPatternContinuation({ &_4_, &_4_, &_4_ });
-    testPatternContinuation({ &_1_, &_2_, &_1_, &_2_ });
+    auto contains = [](const std::vector<CellI*>& found, CellI& expected) { return std::find(found.begin(), found.end(), &expected) != found.end(); };
+    EXPECT_TRUE(contains(testPatternContinuation({ &_1_, &_2_, &_3_ }), _4_));
+    EXPECT_TRUE(contains(testPatternContinuation({ &_1_, &_2_, &_4_ }), _8_));
+    EXPECT_TRUE(contains(testPatternContinuation({ &_8_, &_4_, &_2_ }), _1_));
+    EXPECT_TRUE(contains(testPatternContinuation({ &_1_, &_3_, &_9_ }), w.pools.numbers.get(27)));
+    EXPECT_TRUE(contains(testPatternContinuation({ &_1_, &_3_, &_5_ }), _7_));
+    EXPECT_TRUE(contains(testPatternContinuation({ &_4_, &_4_, &_4_ }), _4_));
+    EXPECT_TRUE(contains(testPatternContinuation({ &_1_, &_2_, &_1_, &_2_ }), _1_));
+    EXPECT_TRUE(contains(testPatternContinuation({ &_2_, &_5_, &_2_, &_5_, &_2_ }), _5_));
     std::cout << "";
 }
 

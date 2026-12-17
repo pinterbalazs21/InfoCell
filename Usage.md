@@ -57,7 +57,14 @@ ToolFinder on number examples, and the compiled cell types, as JSON:
 infocell-cli toolfinder --sequence 1 2 4
 infocell-cli toolfinder --pairs 3:9 5:15 --test 7
 infocell-cli types
+infocell-cli loop -d ../ARC-AGI/data/training -i 68b16354
 ```
+
+`loop`: ARC tasks solved by learned programs run through InfoCell. Program search is C++ in `src/cli/Loop*.cc`; ToolFinder solves the element equation of each pixel group (`y := c - y`) and the constant from a grid getter (`c = width - 1`), and the compiled InfoCell `for` loop builds the output. Also: unions of such loops (mirrors, rotations, tilings), and knowledge tables (`color := table[color]`, or a table over the colors of equal input blocks) run by the same compiled loop. A test input with an unseen table key is not answered. Also: per-pixel tables over features composed from primitive sensors (rays, neighbours, mirrors, objects, `eq(a, b)`), crops by selector, grid cells and scaled frames.
+
+For `loop`, `--library prior.json` reads feature usage counts. On labeled training data, `--update-library counts.json` writes counts from the current run. On development data, `--dump-pool-hit` reports candidate count, distinct predictions, and the one-based rank of the correct prediction when present.
+
+Experimental correspondence search runs alone with `loop --correspondence-only` or after an empty candidate pool with `loop --correspondence`. Set `INFOCELL_CORRESPOND_TRACE=1` for exact demonstration matches. Run `node tools/emergence/test_correspondence.cjs` for synthetic checks. [Development measurements](doc/ExperimentLedger.md#correspondence-search) use a cached baseline.
 
 `infocell-cli --help` and `<command> --help` list everything.
 

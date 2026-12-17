@@ -1381,12 +1381,19 @@ Learner packLearner(const ParseDef& parse)
 
 } // namespace
 
+std::vector<Learner> objectSelectionLearners()
+{
+    std::vector<Learner> ret;
+    for (const ParseDef& parse : kParses) ret.push_back(selectionLearner(parse));
+    return ret;
+}
+
 std::vector<Learner> objectRuleLearners()
 {
     std::vector<Learner> ret;
     for (const ParseDef& parse : kParses) ret.push_back(objectRuleLearner(parse, false));
     for (const ParseDef& parse : kParses) ret.push_back(objectRuleLearner(parse, true));
-    for (const ParseDef& parse : kParses) ret.push_back(selectionLearner(parse));
+    for (auto& l : objectSelectionLearners()) ret.push_back(std::move(l));
     for (const ParseDef& parse : kParses) ret.push_back(packLearner(parse));
     return ret;
 }

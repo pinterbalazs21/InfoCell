@@ -2042,13 +2042,13 @@ void StdLibAst::createSet()
     implIteratorTraitForSetT.addMethod("goToFirstNode")
         .returnType(tt_("SetIterator", "valueType", tp_("valueType")))
         .instructions(
-            set(self(), "node", m_("set") / "first"),
+            set(self(), "node", m_("set") / "index" / "__type__" / "members" / "list" / "first"),
             return_(self()));
 
     implIteratorTraitForSetT.addMethod("getCurrentNodeValue")
         .returnType(at_("ValueType"))
         .instructions(
-            return_(m_("node") / "value"));
+            return_(m_("node") / "value" / "key"));
 
     implIteratorTraitForSetT.addMethod("hasNextNode")
         .returnType("Boolean")
