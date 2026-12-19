@@ -85,8 +85,9 @@ infocell-cli vocabulary
 - `solve`: learn a program per task from its training pairs and score the test outputs; `-i <task-id>`, `-v`, `-c` / `-l` concept prior
 - `explain`: one task as JSON for the viewer; `--partial`: programs learned from single pairs
 - `grammar`: axiom and generator schema from valid strings ([doc/Grammar.md](doc/Grammar.md))
+- `cellgraph`: inspect `CellArena` perceptual scene graphs (`--inspect <task.json>`, `--string <str>`) or replay serialized `SET/GET/NEW` `OpCell` JSON ASTs (`--replay <prog.json> --task <task.json>`)
 - Change log and scores: [doc/SolverRules.md](doc/SolverRules.md)
 
 ## Tests
 
-`cellstest`, `ToolFinderTest` and `arctest` in `build/Release/bin/`.
+`cellstest`, `CellArenaTest`, `ToolFinderTest` and `arctest` in `build/Release/bin/`.

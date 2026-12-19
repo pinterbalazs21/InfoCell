@@ -5,6 +5,8 @@ add_library(cells-lib STATIC
     Ast.cc
     Ast.h
     AstImpl.h
+    CellArena.cc
+    CellArena.h
     Cells.cc
     Cells.h
     Compiler.cc
@@ -40,6 +42,7 @@ target_compile_definitions(cells-lib
 target_link_libraries(cells-lib
     PUBLIC
         fmt::fmt
+        nlohmann_json::nlohmann_json
         spdlog::spdlog
         utf8cpp
         cells-printers

@@ -44,3 +44,13 @@ PRIVATE
     cellstestbase
     tuilib
 )
+
+add_executable(CellArenaTest
+    CellArenaTest.cc
+)
+
+target_link_libraries(CellArenaTest
+PRIVATE
+    cells-lib
+    gtest::gtest
+)

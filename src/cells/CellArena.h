@@ -1,0 +1,386 @@
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+namespace infocell::cells {
+class World;
+}
+
+namespace infocell::cells::graph {
+
+using CellId = uint32_t;
+using SlotId = uint16_t;
+using TypeId = uint16_t;
+
+constexpr CellId kNullCell = 0;
+constexpr SlotId kNullSlot = 0;
+constexpr TypeId kNullType = 0;
+
+using GridData = std::vector<std::vector<int>>;
+
+enum class ValKind : uint8_t
+{
+    Empty = 0,
+    Int,
+    Bool,
+    Ref,
+    Set
+};
+
+struct Val
+{
+    ValKind kind = ValKind::Empty;
+    int64_t num  = 0;
+    std::vector<CellId> items;
+
+    static Val empty() { return {}; }
+    static Val makeInt(int64_t v)
+    {
+        Val r;
+        r.kind = ValKind::Int;
+        r.num  = v;
+        return r;
+    }
+    static Val makeBool(bool v)
+    {
+        Val r;
+        r.kind = ValKind::Bool;
+        r.num  = v ? 1 : 0;
+        return r;
+    }
+    static Val makeRef(CellId c)
+    {
+        if (c == kNullCell) return {};
+        Val r;
+        r.kind = ValKind::Ref;
+        r.num  = static_cast<int64_t>(c);
+        return r;
+    }
+    static Val makeSet(std::vector<CellId> s)
+    {
+        Val r;
+        r.kind  = ValKind::Set;
+        r.items = std::move(s);
+        return r;
+    }
+
+    bool isEmpty() const { return kind == ValKind::Empty; }
+    int64_t asInt(int64_t fallback = 0) const { return kind == ValKind::Int ? num : (kind == ValKind::Bool ? num : fallback); }
+    bool asBool() const { return kind == ValKind::Bool ? (num != 0) : (kind == ValKind::Int ? (num != 0) : !isEmpty()); }
+    CellId asRef() const { return kind == ValKind::Ref ? static_cast<CellId>(num) : kNullCell; }
+
+    bool operator==(const Val& o) const
+    {
+        if (kind != o.kind) return false;
+        if (kind == ValKind::Set) return items == o.items;
+        if (kind == ValKind::Empty) return true;
+        return num == o.num;
+    }
+    bool operator!=(const Val& o) const { return !(*this == o); }
+};
+
+enum class ParseMode : uint8_t
+{
+    Parts4 = 0,
+    Figs8,
+    Multi8,
+    ByColor
+};
+
+enum class EdgePolicy : uint8_t
+{
+    Stop = 0,
+    Wrap,
+    Bounce
+};
+
+enum class OrderKind : uint8_t
+{
+    StrictConflictFree = 0,
+    Sequential,
+    BySlotAsc,
+    BySlotDesc
+};
+
+struct SlotEntry
+{
+    SlotId slot = kNullSlot;
+    Val val;
+};
+
+struct CellRecord
+{
+    TypeId type = kNullType;
+    bool alive  = true;
+    std::vector<SlotEntry> slots;
+};
+
+struct SymbolTable
+{
+    std::vector<std::string> slotNames { "" };
+    std::unordered_map<std::string, SlotId> slotLookup;
+    std::vector<std::string> typeNames { "" };
+    std::unordered_map<std::string, TypeId> typeLookup;
+
+    SlotId internSlot(std::string_view name);
+    SlotId findSlot(std::string_view name) const;
+    const std::string& slotName(SlotId id) const;
+
+    TypeId internType(std::string_view name);
+    TypeId findType(std::string_view name) const;
+    const std::string& typeName(TypeId id) const;
+};
+
+class CellArena
+{
+public:
+    CellArena();
+    explicit CellArena(std::shared_ptr<SymbolTable> symbols);
+
+    SlotId internSlot(std::string_view name) { return m_symbols->internSlot(name); }
+    SlotId findSlot(std::string_view name) const { return m_symbols->findSlot(name); }
+    const std::string& slotName(SlotId id) const { return m_symbols->slotName(id); }
+
+    TypeId internType(std::string_view name) { return m_symbols->internType(name); }
+    TypeId findType(std::string_view name) const { return m_symbols->findType(name); }
+    const std::string& typeName(TypeId id) const { return m_symbols->typeName(id); }
+
+    CellId env() const { return m_env; }
+    size_t cellCount() const { return m_cells.size() > 1 ? m_cells.size() - 1 : 0; }
+    size_t liveCount() const;
+
+    CellId create(TypeId type);
+    CellId create(std::string_view typeName);
+    bool alive(CellId c) const;
+    TypeId typeOf(CellId c) const;
+
+    bool has(CellId c, SlotId s) const;
+    bool has(CellId c, std::string_view slotName) const;
+
+    Val get(CellId c, SlotId s) const;
+    Val get(CellId c, std::string_view slotName) const;
+
+    void set(CellId c, SlotId s, Val v);
+    void set(CellId c, std::string_view slotName, Val v);
+
+    void erase(CellId c, SlotId s);
+    void erase(CellId c, std::string_view slotName);
+    void eraseCell(CellId c);
+
+    void addToSet(CellId c, SlotId s, CellId item);
+    void addToSet(CellId c, std::string_view slotName, CellId item);
+
+    void mapPut(CellId mapCell, int64_t key, Val val);
+    bool mapHas(CellId mapCell, int64_t key) const;
+    Val mapGet(CellId mapCell, int64_t key) const;
+
+    std::vector<CellId> ofType(TypeId t) const;
+    std::vector<CellId> ofType(std::string_view typeName) const;
+    const std::vector<SlotEntry>& slotsOf(CellId c) const;
+
+    CellId loadGrid(const GridData& g, ParseMode mode = ParseMode::Parts4, bool enrich = true);
+    void enrichGridPercepts(CellId gridCell, ParseMode mode = ParseMode::Parts4);
+    std::optional<GridData> extractGrid(CellId gridCell = kNullCell) const;
+
+    CellId loadString(std::string_view text);
+    std::optional<std::string> extractString(CellId strCell = kNullCell) const;
+
+    uint64_t stateHash() const;
+    nlohmann::json summaryJson() const;
+
+private:
+    void initStandardSymbols();
+    uint64_t hashValStructural(const Val& v, int depth) const;
+
+    std::shared_ptr<SymbolTable> m_symbols;
+    std::vector<CellRecord> m_cells;
+    std::vector<std::vector<CellId>> m_byType;
+    CellId m_env = kNullCell;
+};
+
+struct ExprNode;
+struct PredNode;
+struct OpNode;
+
+using ExprPtr = std::shared_ptr<ExprNode>;
+using PredPtr = std::shared_ptr<PredNode>;
+using OpPtr   = std::shared_ptr<OpNode>;
+
+enum class ArithOp : uint8_t
+{
+    Add = 0,
+    Sub,
+    Mul,
+    Mod
+};
+
+enum class CmpOp : uint8_t
+{
+    Eq = 0,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge
+};
+
+struct QueryNode
+{
+    std::string typeName;
+    PredPtr where;
+};
+
+enum class ExprKind : uint8_t
+{
+    LitInt = 0,
+    LitBool,
+    EnvRef,
+    VarRef,
+    CellConst,
+    GetSlot,
+    MapLookup,
+    Arith,
+    NewCell,
+    Unique
+};
+
+struct ExprNode
+{
+    ExprKind kind = ExprKind::LitInt;
+    int64_t intVal = 0;
+    bool boolVal = false;
+    CellId cellVal = kNullCell;
+    std::string name;
+    ArithOp arith = ArithOp::Add;
+    ExprPtr lhs;
+    ExprPtr rhs;
+    QueryNode query;
+
+    static ExprPtr litInt(int64_t v);
+    static ExprPtr litBool(bool v);
+    static ExprPtr env();
+    static ExprPtr var(std::string varName);
+    static ExprPtr cellConst(CellId id);
+    static ExprPtr get(ExprPtr base, std::string slotName);
+    static ExprPtr mapGet(ExprPtr mapExpr, ExprPtr keyExpr);
+    static ExprPtr binary(ArithOp op, ExprPtr a, ExprPtr b);
+    static ExprPtr newCell(std::string typeName);
+    static ExprPtr unique(std::string typeName, PredPtr where);
+};
+
+enum class PredKind : uint8_t
+{
+    LitBool = 0,
+    HasSlot,
+    MapHas,
+    Compare,
+    And,
+    Or,
+    Not,
+    CanStepObject
+};
+
+struct PredNode
+{
+    PredKind kind = PredKind::LitBool;
+    bool boolVal = true;
+    CmpOp cmp = CmpOp::Eq;
+    std::string slotName;
+    ExprPtr lhs;
+    ExprPtr rhs;
+    ExprPtr extra;
+    PredPtr p1;
+    PredPtr p2;
+
+    static PredPtr lit(bool v);
+    static PredPtr has(ExprPtr cellExpr, std::string slot);
+    static PredPtr mapHas(ExprPtr mapExpr, ExprPtr keyExpr);
+    static PredPtr compare(CmpOp op, ExprPtr a, ExprPtr b);
+    static PredPtr and_(PredPtr a, PredPtr b);
+    static PredPtr or_(PredPtr a, PredPtr b);
+    static PredPtr not_(PredPtr a);
+    static PredPtr canStep(ExprPtr objExpr, ExprPtr dxExpr, ExprPtr dyExpr);
+};
+
+enum class OpKind : uint8_t
+{
+    Seq = 0,
+    SetSlot,
+    EraseSlot,
+    MapSet,
+    If,
+    For,
+    Repeat,
+    CropToCell,
+    StepObject,
+    StringAppend,
+    StringReplace
+};
+
+struct OrderSpec
+{
+    OrderKind kind = OrderKind::StrictConflictFree;
+    std::string slotName;
+};
+
+struct OpNode
+{
+    OpKind kind = OpKind::Seq;
+    std::string name;
+    std::string strArg;
+    int maxSteps = 32;
+    EdgePolicy edge = EdgePolicy::Stop;
+    OrderSpec order;
+    QueryNode query;
+    ExprPtr e1;
+    ExprPtr e2;
+    ExprPtr e3;
+    ExprPtr e4;
+    PredPtr cond;
+    OpPtr body;
+    OpPtr alt;
+    std::vector<OpPtr> steps;
+
+    static OpPtr seq(std::vector<OpPtr> items);
+    static OpPtr set(ExprPtr target, std::string slot, ExprPtr val);
+    static OpPtr erase(ExprPtr target, std::string slot);
+    static OpPtr mapSet(ExprPtr mapExpr, ExprPtr keyExpr, ExprPtr valExpr);
+    static OpPtr if_(PredPtr cond, OpPtr thenOp, OpPtr elseOp = nullptr);
+    static OpPtr forEach(std::string varName, QueryNode q, OpPtr body, OrderSpec ord = {});
+    static OpPtr repeat(OpPtr stepOp, PredPtr guard, int maxSteps = 32);
+    static OpPtr crop(ExprPtr boxCellExpr, ParseMode mode = ParseMode::Parts4);
+    static OpPtr stepObject(ExprPtr objExpr, ExprPtr dxExpr, ExprPtr dyExpr, EdgePolicy edge = EdgePolicy::Stop, ExprPtr stampColor = nullptr);
+    static OpPtr strAppend(ExprPtr chExpr);
+    static OpPtr strReplace(std::string pat, std::string repl);
+};
+
+struct OpProgram
+{
+    OpPtr root;
+    ParseMode parseMode = ParseMode::Parts4;
+};
+
+CellId materializeProgramInArena(CellArena& arena, const OpProgram& prog);
+bool executeProgram(CellArena& arena, const OpProgram& prog, int maxTicks = 20000);
+
+double programCost(const OpProgram& prog);
+std::string formatProgram(const OpProgram& prog);
+
+nlohmann::json programToJson(const OpProgram& prog);
+OpProgram programFromJson(const nlohmann::json& j);
+
+std::optional<GridData> replayGridProgramJson(const nlohmann::json& progJson, const GridData& input);
+std::optional<std::string> replayStringProgramJson(const nlohmann::json& progJson, std::string_view input);
+
+bool executeCoreOnNativeOpActivator(World& w, CellArena& arena, const OpProgram& prog);
+
+} // namespace infocell::cells::graph

@@ -3,6 +3,8 @@ add_library(cli-lib STATIC
     App.h
     CellCommands.cc
     CellCommands.h
+    CellGraphCommands.cc
+    CellGraphCommands.h
     LoopCommands.cc
     LoopCommands.h
     LoopCompose.cc
