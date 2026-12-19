@@ -23,6 +23,7 @@ void addCellGraphCommands(CLI::App& app)
     static std::string inspectString;
     static std::string replayProgramPath;
     static std::string replayTaskPath;
+    static bool matchedMaps = false;
     static bool solveMode = false;
     static std::string dataFolder;
     static std::vector<std::string> taskIds;
@@ -34,6 +35,7 @@ void addCellGraphCommands(CLI::App& app)
     cmd->add_option("--string", inspectString, "Formal string to load into CellArena");
     cmd->add_option("--replay", replayProgramPath, "Serialized OpProgram JSON file to replay")->check(CLI::ExistingFile);
     cmd->add_option("--task", replayTaskPath, "ARC task JSON file for --replay")->check(CLI::ExistingFile);
+    cmd->add_flag("--matched-maps", matchedMaps, "Use a common map producer catalog and direct distinct-value lookup");
     cmd->add_flag("--solve", solveMode, "Synthesize OpProgram ASTs on ARC tasks");
     cmd->add_option("-d,--data", dataFolder, "Folder of ARC task JSON files for --solve")->check(CLI::ExistingDirectory);
     cmd->add_option("-i,--ids", taskIds, "Optional subset of task IDs for --solve");
@@ -50,6 +52,7 @@ void addCellGraphCommands(CLI::App& app)
             }
             SynthConfig cfg;
             cfg.arm        = *armOpt;
+            cfg.matchedMaps = matchedMaps;
             cfg.maxStates  = stateBudget;
             cfg.verifyLopo = true;
 
@@ -110,6 +113,17 @@ void addCellGraphCommands(CLI::App& app)
                     rec["states_expanded"]      = tel.statesExpanded;
                     rec["peak_arena_cells"]     = tel.peakArenaCells;
                     rec["bindings_consumed"]    = 0;
+                    rec["vm_ticks"]             = tel.vmTicks;
+                    rec["producer_attempts"]    = tel.producerAttempts;
+                    rec["replays"]              = tel.replayed;
+                    rec["lopo_states"]          = tel.foldStates;
+                    rec["lopo_candidates"]      = tel.foldCandidates;
+                    rec["lopo_top1"]            = tel.lopoTop1;
+                    rec["lopo_pass2"]           = tel.lopoPass2;
+                    rec["lopo_coverage"]        = tel.lopoCoverage;
+                    rec["budget_exhausted"]     = tel.exhausted;
+                    rec["depth"]                = tel.deepestRound;
+                    rec["correct_rank"]         = 0;
 
                     totals["candidates_generated"] += tel.candidatesGenerated;
                     totals["states_expanded"] += tel.statesExpanded;
@@ -125,7 +139,14 @@ void addCellGraphCommands(CLI::App& app)
                         };
                         bool hit1 = matchesExpected(groups[0].outs);
                         bool hit2 = groups.size() > 1 && matchesExpected(groups[1].outs);
-                        const auto& chosen = (!hit1 && hit2) ? groups[1].best : groups[0].best;
+                        const auto& chosen  = groups[0].best;
+                        rec["correct_rank"] = hit1 ? 1 : hit2 ? 2
+                                                              : 0;
+                        rec["top1_program"] = programToJson(chosen.program);
+                        if (groups.size() > 1)
+                            rec["top2_program"] = programToJson(groups[1].best.program);
+                        rec["solved_bindings"] = hit1 ? chosen.bindingsConsumed : hit2 ? groups[1].best.bindingsConsumed
+                                                                                       : 0;
 
                         rec["program"]           = chosen.dsl;
                         rec["mdl_cost"]          = chosen.cost;
@@ -140,7 +161,7 @@ void addCellGraphCommands(CLI::App& app)
                         }
                     }
                 } catch (...) {
-                    rec["test"] = "none";
+                    rec["test"] = "error";
                     rec["top1"] = "none";
                 }
 

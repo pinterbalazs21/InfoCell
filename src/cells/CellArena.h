@@ -109,7 +109,8 @@ enum class OrderKind : uint8_t
     StrictConflictFree = 0,
     Sequential,
     BySlotAsc,
-    BySlotDesc
+    BySlotDesc,
+    SequentialDesc
 };
 
 enum class QueryScope : uint8_t
@@ -232,7 +233,15 @@ public:
     std::vector<CellId> queryScoped(QueryScope scope, std::string_view typeName, std::string_view envSlot = "") const;
     const std::vector<SlotEntry>& slotsOf(CellId c) const;
 
-    CellId loadGrid(const GridData& g, ParseMode mode = ParseMode::Parts4, bool enrich = true);
+    CellId loadGrid(const GridData& g, ParseMode mode = ParseMode::Parts4, bool enrich = true, int forcedBg = -1);
+    void preserveInput();
+    bool isInputCell(CellId id) const;
+    void trackWrites()
+    {
+        m_trackWrites = true;
+        m_writes.clear();
+    }
+    const auto& writes() const { return m_writes; }
     void enrichGridPercepts(CellId gridCell, ParseMode mode = ParseMode::Parts4);
     std::optional<GridData> extractGrid(CellId gridCell = kNullCell) const;
 
@@ -271,6 +280,8 @@ private:
     size_t m_numCells = 0;
     CellId m_env      = kNullCell;
     uint64_t m_epoch  = 0;
+    bool m_trackWrites = false;
+    std::vector<std::pair<CellId, SlotId>> m_writes;
     bool m_journaling = false;
     std::vector<UndoEntry> m_journal;
 };
@@ -320,7 +331,8 @@ enum class ExprKind : uint8_t
     MapLookup,
     Arith,
     NewCell,
-    Unique
+    Unique,
+    UniqueValue
 };
 
 struct ExprNode
@@ -344,6 +356,7 @@ struct ExprNode
     static ExprPtr mapGet(ExprPtr mapExpr, ExprPtr keyExpr);
     static ExprPtr binary(ArithOp op, ExprPtr a, ExprPtr b);
     static ExprPtr newCell(std::string typeName);
+    static ExprPtr uniqueValue(QueryNode query, std::string slot);
     static ExprPtr unique(std::string typeName, PredPtr where, QueryScope scope = QueryScope::ActiveScene, std::string scopeSlot = "");
 };
 
@@ -362,6 +375,7 @@ enum class PredKind : uint8_t
 struct PredNode
 {
     PredKind kind = PredKind::LitBool;
+    EdgePolicy edge = EdgePolicy::Stop;
     bool boolVal  = true;
     CmpOp cmp     = CmpOp::Eq;
     std::string slotName;
@@ -378,7 +392,7 @@ struct PredNode
     static PredPtr and_(PredPtr a, PredPtr b);
     static PredPtr or_(PredPtr a, PredPtr b);
     static PredPtr not_(PredPtr a);
-    static PredPtr canStep(ExprPtr objExpr, ExprPtr dxExpr, ExprPtr dyExpr);
+    static PredPtr canStep(ExprPtr objExpr, ExprPtr dxExpr, ExprPtr dyExpr, EdgePolicy edge = EdgePolicy::Stop);
 };
 
 enum class OpKind : uint8_t
@@ -393,7 +407,18 @@ enum class OpKind : uint8_t
     CropToCell,
     StepObject,
     StringAppend,
-    StringReplace
+    StringReplace,
+    OverlayPanels,
+    StampAtAnchor,
+    FillRegionFromSeed
+};
+
+enum class Reduction : uint8_t
+{
+    Or,
+    And,
+    Xor,
+    Diff
 };
 
 struct OrderSpec
@@ -409,6 +434,11 @@ struct OpNode
     std::string strArg;
     int maxSteps    = 32;
     EdgePolicy edge = EdgePolicy::Stop;
+    Reduction reduction = Reduction::Or;
+    bool refreshScene = false;
+    bool inner = false;
+    bool eraseSource = false;
+    bool enclosedOnly = false;
     OrderSpec order;
     QueryNode query;
     ExprPtr e1;
@@ -429,6 +459,9 @@ struct OpNode
     static OpPtr repeat(OpPtr stepOp, PredPtr guard, int maxSteps = 32);
     static OpPtr crop(ExprPtr boxCellExpr, ParseMode mode = ParseMode::Parts4);
     static OpPtr stepObject(ExprPtr objExpr, ExprPtr dxExpr, ExprPtr dyExpr, EdgePolicy edge = EdgePolicy::Stop, ExprPtr stampColor = nullptr);
+    static OpPtr overlayPanels(Reduction reduction, int bg = -1);
+    static OpPtr stampAtAnchor(ExprPtr tmpl, ExprPtr color, bool eraseSource = false);
+    static OpPtr fillRegionFromSeed(PredPtr wall, bool enclosedOnly);
     static OpPtr strAppend(ExprPtr chExpr);
     static OpPtr strReplace(std::string pat, std::string repl);
 };
@@ -437,6 +470,7 @@ struct OpProgram
 {
     OpPtr root;
     ParseMode parseMode = ParseMode::Parts4;
+    int forcedBg        = -1;
 };
 
 enum class NativeSupport : uint8_t
@@ -448,7 +482,15 @@ enum class NativeSupport : uint8_t
 CellId materializeProgramInArena(CellArena& arena, const OpProgram& prog);
 OpProgram reconstructProgramFromArena(const CellArena& arena, CellId progCell);
 
-bool executeProgram(CellArena& arena, const OpProgram& prog, int maxTicks = 20000);
+struct ExecutionTrace
+{
+    int ticks = 0;
+    std::vector<const OpNode*> activeLoops;
+    std::vector<std::string> reads;
+};
+
+bool matchesCell(const CellArena& arena, const PredPtr& pred, const std::string& var, CellId id);
+bool executeProgram(CellArena& arena, const OpProgram& prog, int maxTicks = 20000, ExecutionTrace* trace = nullptr);
 
 double programCost(const OpProgram& prog);
 std::string formatProgram(const OpProgram& prog);

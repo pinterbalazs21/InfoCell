@@ -618,6 +618,14 @@ TEST(CellArenaTest, Milestone2_FourArmComparison_DominoLegendCropAndRecolor)
     EXPECT_EQ(*predictWithArm(candsD.front().program, testIn, SynthArm::ArmD_DemandObligations), testOut);
     EXPECT_GE(candsD.front().bindingsConsumed, 1);
     EXPECT_LT(telD.statesExpanded, telC.statesExpanded);
+    for (auto arm : { SynthArm::ArmB_ImmutableInput, SynthArm::ArmC_ForwardBindings, SynthArm::ArmD_DemandObligations }) {
+        SynthConfig cfg { arm };
+        cfg.matchedMaps = true;
+        auto candidates = synthesizePrograms(train, cfg);
+        ASSERT_FALSE(candidates.empty()) << static_cast<int>(arm);
+        EXPECT_EQ(predictWithArm(candidates.front().program, testIn, arm), testOut);
+        EXPECT_EQ(candidates.front().bindingsConsumed, arm == SynthArm::ArmB_ImmutableInput ? 0 : 1);
+    }
 }
 
 TEST(CellArenaTest, Milestone2_DemandAbductionOutperformsForwardAndInputOnRelationalHoleLegend)
@@ -725,6 +733,175 @@ TEST(CellArenaTest, Milestone2_SameSizeHoleFillByContainerColorSynthesis)
     auto cands = synthesizePrograms(train, SynthConfig { SynthArm::ArmA_GridOnly, 64, 8, true });
     ASSERT_FALSE(cands.empty());
     EXPECT_EQ(*predictWithArm(cands.front().program, testIn, SynthArm::ArmA_GridOnly), testOut);
+}
+
+TEST(CellArenaTest, ExplicitWritesConflictAndHistoricalInputIsReadOnly)
+{
+    CellArena a;
+    a.loadGrid({ { 2, 0, 3 }, { 0, 0, 0 } });
+    a.set(a.env(), "reg0", Val::makeInt(2));
+    auto o = ExprNode::var("o");
+    OpProgram conflict { OpNode::forEach("o", { "Object", nullptr },
+                                         OpNode::set(ExprNode::env(), "reg0", ExprNode::get(o, "color"))) };
+    EXPECT_FALSE(executeProgram(a, conflict));
+    EXPECT_EQ(a.get(a.env(), "reg0").asInt(), 2);
+    auto paint = OpNode::set(o, "color", ExprNode::litInt(7));
+    ASSERT_TRUE(executeProgram(a, { OpNode::forEach("o", { "Object", nullptr }, paint) }));
+    auto old = a.queryScoped(QueryScope::OriginalInput, "Object");
+    ASSERT_EQ(old.size(), 2u);
+    EXPECT_EQ(a.get(old.front(), "color").asInt(), 2);
+    EXPECT_EQ(a.get(old.back(), "color").asInt(), 3);
+    EXPECT_FALSE(executeProgram(a, { OpNode::forEach("o", { "Object", nullptr, QueryScope::OriginalInput }, paint) }));
+}
+
+TEST(CellArenaTest, GuardedEdgePoliciesAndDistinctValue)
+{
+    for (auto edge : { EdgePolicy::Stop, EdgePolicy::Wrap, EdgePolicy::Bounce }) {
+        auto o  = ExprNode::var("o");
+        auto dx = ExprNode::litInt(1), dy = ExprNode::litInt(0);
+        auto op = OpNode::repeat(OpNode::stepObject(o, dx, dy, edge), PredNode::canStep(o, dx, dy, edge), 1);
+        OpProgram p { OpNode::forEach("o", { "Object", nullptr }, op, { OrderKind::Sequential, "" }) };
+        CellArena a;
+        auto rec = reconstructProgramFromArena(a, materializeProgramInArena(a, p));
+        EXPECT_EQ(programToJson(rec), programToJson(p));
+        GridData expected { { 0, 0, 0, 0 } };
+        expected[0][edge == EdgePolicy::Wrap ? 0 : edge == EdgePolicy::Bounce ? 2
+                                                                              : 3] = 2;
+        EXPECT_EQ(replayGridProgramJson(programToJson(rec), { { 0, 0, 0, 2 } }), expected);
+    }
+    auto expr = ExprNode::uniqueValue({ "Pair", nullptr, QueryScope::OriginalInput }, "to");
+    OpProgram p { OpNode::set(ExprNode::env(), "reg0", expr) };
+    for (int c : { 3, 4 }) {
+        CellArena a;
+        a.loadGrid({ { 2, 3, 0, 2, c }, { 0, 0, 0, 0, 0 } });
+        EXPECT_EQ(executeProgram(a, p), c == 3);
+    }
+}
+
+TEST(CellArenaTest, BackgroundConsensusSurvivesReplay)
+{
+    GridPairs train;
+    for (int n : { 3, 8, 10 }) {
+        GridData x(n, std::vector<int>(n));
+        for (int j = 0; j < 3; ++j)
+            for (int i = 0; i < 3; ++i)
+                x[j][i] = 1;
+        x[1][1] = 0;
+        auto y  = x;
+        y[1][1] = 4;
+        train.push_back({ x, y });
+    }
+    SynthConfig cfg;
+    cfg.verifyLopo = false;
+    auto programs  = synthesizePrograms(train, cfg);
+    ASSERT_FALSE(programs.empty());
+    EXPECT_EQ(programs.front().program.forcedBg, 0);
+    for (auto& [x, y] : train)
+        EXPECT_EQ(replayGridProgramJson(programToJson(programs.front().program), x), y);
+}
+
+TEST(CellArenaTest, BridgeColorIsAnObservablePixelSlot)
+{
+    GridPairs train;
+    for (int c : { 2, 3, 4 }) {
+        GridData x { { 0, 0, 0, 0, 0 }, { c, 0, 0, 0, c }, { 0, 0, 0, 0, 0 } };
+        auto y = x;
+        y[1]   = { c, c, c, c, c };
+        train.push_back({ x, y });
+    }
+    auto programs = synthesizePrograms(train);
+    ASSERT_FALSE(programs.empty());
+    GridData x { { 0, 0, 0, 0, 0 }, { 7, 0, 0, 0, 7 }, { 0, 0, 0, 0, 0 } };
+    auto y = x;
+    y[1]   = { 7, 7, 7, 7, 7 };
+    EXPECT_EQ(replayGridProgramJson(programToJson(programs.front().program), x), y);
+}
+
+TEST(CellArenaTest, AlternativeParseIdentity)
+{
+    GridPairs train;
+    for (int c : { 2, 3, 4 })
+        train.push_back({ { { 0, c, 0, 0, 0 }, { 0, 0, c, 0, 0 }, { 0, 0, 0, 0, 0 } },
+                          { { 0, 0, 0, c, 0 }, { 0, 0, 0, 0, c }, { 0, 0, 0, 0, 0 } } });
+    auto results = synthesizePrograms(train);
+    ASSERT_FALSE(results.empty());
+    EXPECT_NE(results.front().program.parseMode, ParseMode::Parts4);
+}
+
+TEST(CellArenaTest, OverlayPanelReductionAndBackgroundReplay)
+{
+    GridData x { { 1, 0, 5, 0, 2 }, { 0, 1, 5, 0, 2 } };
+    GridData ys[] = { { { 1, 2 }, { 0, 1 } }, { { 0, 0 }, { 0, 1 } }, { { 1, 2 }, { 0, 0 } }, { { 1, 0 }, { 0, 0 } } };
+    for (int k = 0; k < 4; ++k) {
+        OpProgram p { OpNode::overlayPanels(static_cast<Reduction>(k)), ParseMode::Parts4, 0 };
+        CellArena a;
+        auto rec = reconstructProgramFromArena(a, materializeProgramInArena(a, p));
+        EXPECT_EQ(programToJson(rec), programToJson(p));
+        EXPECT_EQ(replayGridProgramJson(programToJson(rec), x), ys[k]);
+        EXPECT_EQ(checkNativeOpSupport(p), NativeSupport::UnsupportedConstruct);
+    }
+    CellArena a;
+    a.loadGrid({ { 1, 1, 1 }, { 1, 0, 1 }, { 1, 1, 2 } }, ParseMode::Parts4, true, 0);
+    EXPECT_EQ(a.get(a.activeScene(), "bg").asInt(), 0);
+}
+
+TEST(CellArenaTest, SeedFillRejectsAmbiguousAndOpenCompartments)
+{
+    GridData x { { 5, 5, 5, 5, 5, 0, 3 }, { 5, 2, 0, 0, 5, 0, 0 }, { 5, 0, 0, 0, 5, 0, 0 }, { 5, 5, 5, 5, 5, 0, 0 } };
+    auto wall = PredNode::compare(CmpOp::Eq, ExprNode::get(ExprNode::var("_"), "color"), ExprNode::litInt(5));
+    OpProgram p { OpNode::fillRegionFromSeed(wall, true), ParseMode::Parts4, 0 };
+    CellArena a;
+    auto rec = reconstructProgramFromArena(a, materializeProgramInArena(a, p));
+    EXPECT_EQ(programToJson(rec), programToJson(p));
+    auto y = x;
+    for (int j : { 1, 2 })
+        for (int i : { 1, 2, 3 })
+            y[j][i] = 2;
+    EXPECT_EQ(replayGridProgramJson(programToJson(rec), x), y);
+    x[2][3] = 4;
+    EXPECT_EQ(replayGridProgramJson(programToJson(rec), x), x);
+}
+
+TEST(CellArenaTest, HideMarkersThenSlide)
+{
+    GridPairs train;
+    for (int w : { 7, 8, 9 }) {
+        GridData x(3, std::vector<int>(w));
+        x[1][1]     = 2;
+        x[1][3]     = 4;
+        x[1][w - 1] = 5;
+        auto y      = x;
+        y[1][1] = y[1][3] = 0;
+        y[1][w - 2]       = 2;
+        train.emplace_back(x, y);
+    }
+    SynthConfig cfg;
+    cfg.rounds = 1;
+    EXPECT_TRUE(synthesizePrograms(train, cfg).empty());
+    cfg.rounds = 3;
+    SynthTelemetry tel;
+    auto result = synthesizePrograms(train, cfg, &tel);
+    ASSERT_FALSE(result.empty());
+    EXPECT_NE(result.front().dsl.find("REPEAT"), std::string::npos);
+    EXPECT_LE(tel.statesExpanded, cfg.maxStates);
+    EXPECT_EQ(tel.lopoPass2, 3);
+}
+
+TEST(CellArenaTest, StampBoundOutsideTemplate)
+{
+    auto pair = [](int c) {
+        GridData x { { 0, c, 0, 0, 0, 0, 0 }, { c, 3, c, 0, 0, 0, 0 }, { 0, c, 0, 0, 0, 0, 0 }, { 0, 0, 0, 0, 0, 0, 0 }, { 0, 0, 0, 0, 0, 0, 0 }, { 5, 5, 5, 5, 5, 5, 5 }, { 0, 0, 0, 0, 0, 0, 0 }, { 0, 3, 0, 0, 0, 3, 0 }, { 0, 0, 0, 0, 0, 0, 0 }, { 0, 0, 0, 0, 0, 0, 0 } };
+        GridData y { { 0, c, 0, 0, 0, c, 0 }, { c, 3, c, 0, c, 3, c }, { 0, c, 0, 0, 0, c, 0 }, { 0, 0, 0, 0, 0, 0, 0 } };
+        return std::make_pair(x, y);
+    };
+    GridPairs train { pair(2), pair(4), pair(6) };
+    for (auto arm : { SynthArm::ArmA_GridOnly, SynthArm::ArmB_ImmutableInput, SynthArm::ArmC_ForwardBindings })
+        EXPECT_TRUE(synthesizePrograms(train, { arm }).empty());
+    auto results = synthesizePrograms(train);
+    ASSERT_FALSE(results.empty());
+    auto [x, y] = pair(7);
+    EXPECT_EQ(results.front().bindingsConsumed, 1);
+    EXPECT_EQ(replayGridProgramJson(programToJson(results.front().program), x), y);
 }
 
 } // namespace
