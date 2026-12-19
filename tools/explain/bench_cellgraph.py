@@ -71,7 +71,8 @@ def run_arm(mode, arm, budget, workers, chunk, matched=False):
         "errors": c["error"],
         **{k: sum(r.get(k, 0) for r in rows) for k in (
             "vm_ticks", "producer_attempts", "replays", "lopo_states", "lopo_candidates",
-            "lopo_top1", "lopo_pass2", "lopo_coverage", "budget_exhausted"
+            "lopo_top1", "lopo_pass2", "lopo_coverage", "budget_exhausted",
+            "page_detaches", "parse_us", "select_us", "branch_us", "hash_us", "replay_us"
         )},
         "candidates": sum(r.get("candidates_generated", 0) for r in rows),
         "states": sum(r.get("states_expanded", 0) for r in rows),
@@ -93,6 +94,15 @@ def run_arm(mode, arm, budget, workers, chunk, matched=False):
         subset = {r["task"] for r in misses if r["test"] == "none" and changes_shape(r["task"])}
         selected = [r for r in rows if r["task"] in subset]
         summary["dimension_misses"] = dict(Counter(r["test"] for r in selected))
+        loop_solved = {r["task"] for r in misses if r["test"] == "correct"}
+        cg_solved = {r["task"] for r in rows if r["test"] == "correct"}
+        summary["loop_vs_cg"] = {
+            "loop_solved": len(loop_solved),
+            "cg_solved": len(cg_solved),
+            "shared": len(loop_solved & cg_solved),
+            "cg_exclusive": len(cg_solved - loop_solved),
+            "union": len(loop_solved | cg_solved),
+        }
     print(json.dumps(summary), flush=True)
     if mode in ("dev", "arc1"):
         (ROOT / "build" / f"cellgraph-{mode}-arm{arm}{'-matched' if matched else ''}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))

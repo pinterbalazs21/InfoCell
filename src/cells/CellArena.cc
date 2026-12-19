@@ -149,9 +149,18 @@ void CellArena::initStandardSymbols()
     for (std::string_view t : { "Env", "Grid", "Pixel", "Object", "Hole", "Panel", "Pair", "Map", "MapEntry", "String", "Symbol", "ProgAst", "OpAst", "ExprAst", "PredAst", "QueryAst" }) {
         internType(t);
     }
-    for (std::string_view s : { "scene", "input", "sceneOwner", "out", "reg0", "reg1", "map0", "x", "y", "color", "width", "height", "bg", "area", "colors", "left", "top", "right", "bottom", "pixels", "objects", "holes", "panels", "pairs", "islands", "inside", "owner", "owners", "container", "panel", "localX", "localY", "from", "to", "dx", "dy", "entries", "key", "value", "symbols", "length", "ch", "index", "next", "prev", "isHollowFrame", "fgArea", "isLargest", "kind", "nameSym", "strArgSym", "intVal", "boolVal", "cellVal", "arith", "cmp", "maxSteps", "edge", "orderKind", "orderSlotSym", "query", "queryScope", "scopeSlotSym", "typeSym", "where", "lhs", "rhs", "extra", "p1", "p2", "e1", "e2", "e3", "e4", "cond", "body", "alt", "steps", "root", "parseMode" }) {
+    for (std::string_view s : { "scene", "input", "sceneOwner", "out", "reg0", "reg1", "map0", "x", "y", "color", "width", "height", "bg", "area", "colors", "left", "top", "right", "bottom", "pixels", "objects", "holes", "panels", "pairs", "islands", "inside", "owner", "owners", "container", "panel", "localX", "localY", "from", "to", "dx", "dy", "entries", "key", "value", "symbols", "length", "ch", "index", "next", "prev", "isHollowFrame", "fgArea", "isLargest", "kind", "nameSym", "strArgSym", "intVal", "boolVal", "cellVal", "arith", "cmp", "maxSteps", "edge", "orderKind", "orderSlotSym", "query", "queryScope", "scopeSlotSym", "typeSym", "where", "lhs", "rhs", "extra", "p1", "p2", "e1", "e2", "e3", "e4", "cond", "body", "alt", "steps", "root", "parseMode", "forcedBg", "overlap", "bridgeColor", "rowBridge", "columnBridge", "diagonalBridge", "antiDiagonalBridge" }) {
         internSlot(s);
     }
+    m_tPixel          = findType("Pixel");
+    m_sColor          = findSlot("color");
+    m_sIndex          = findSlot("index");
+    m_sSceneOwner     = findSlot("sceneOwner");
+    m_sBridgeColor    = findSlot("bridgeColor");
+    m_sRowBridge      = findSlot("rowBridge");
+    m_sColBridge      = findSlot("columnBridge");
+    m_sDiagBridge     = findSlot("diagonalBridge");
+    m_sAntiDiagBridge = findSlot("antiDiagonalBridge");
     if (m_byType->size() < m_symbols->typeNames.size()) {
         m_byType->resize(m_symbols->typeNames.size());
     }
@@ -167,6 +176,7 @@ CellRecord& CellArena::mutableRecord(CellId c)
     size_t pageIdx = c >> kPageShift;
     if (m_pages[pageIdx].use_count() > 1) {
         m_pages[pageIdx] = std::make_shared<Page>(*m_pages[pageIdx]);
+        ++m_pageDetaches;
     }
     return m_pages[pageIdx]->records[c & kPageMask];
 }
@@ -304,11 +314,78 @@ TypeId CellArena::typeOf(CellId c) const
     return alive(c) ? record(c).type : kNullType;
 }
 
+int CellArena::bridgeSlotIndex(SlotId s) const
+{
+    if (s == m_sBridgeColor) return 0;
+    if (s == m_sRowBridge) return 1;
+    if (s == m_sColBridge) return 2;
+    if (s == m_sDiagBridge) return 3;
+    if (s == m_sAntiDiagBridge) return 4;
+    return -1;
+}
+
+void CellArena::ensureBridgeCache(CellId gridCell) const
+{
+    if (m_bridgeCache && m_bridgeCache->grid == gridCell && m_bridgeCache->sceneVersion == m_sceneVersion && m_bridgeCache->pixelEpoch == m_gridPixelEpoch) {
+        return;
+    }
+    auto cache          = std::make_shared<BridgeCache>();
+    cache->grid         = gridCell;
+    cache->sceneVersion = m_sceneVersion;
+    cache->pixelEpoch   = m_gridPixelEpoch;
+    auto gOpt           = extractGrid(gridCell);
+    if (gOpt && !gOpt->empty() && !(*gOpt)[0].empty()) {
+        const GridData& g = *gOpt;
+        int h             = static_cast<int>(g.size());
+        int w             = static_cast<int>(g[0].size());
+        int bg            = static_cast<int>(get(gridCell, "bg").asInt(0));
+        cache->slots.assign(static_cast<size_t>(w * h), { -1, -1, -1, -1, -1 });
+        auto connect = [&](int dx, int dy, int slotIdx) {
+            auto inside = [=](int x, int y) { return x >= 0 && y >= 0 && x < w && y < h; };
+            for (int j = 0; j < h; ++j)
+                for (int i = 0; i < w; ++i) {
+                    if (inside(i - dx, j - dy))
+                        continue;
+                    int last = bg;
+                    for (int x = i, y = j; inside(x, y); x += dx, y += dy) {
+                        if (g[y][x] == bg)
+                            continue;
+                        if (last == g[y][x]) {
+                            for (int u = x - dx, v = y - dy; inside(u, v) && g[v][u] == bg; u -= dx, v -= dy) {
+                                auto& entry   = cache->slots[static_cast<size_t>(v * w + u)];
+                                entry[slotIdx] = static_cast<int8_t>(last);
+                                if (entry[0] < 0)
+                                    entry[0] = static_cast<int8_t>(last);
+                            }
+                        }
+                        last = g[y][x];
+                    }
+                }
+        };
+        connect(1, 0, 1);
+        connect(0, 1, 2);
+        connect(1, 1, 3);
+        connect(1, -1, 4);
+    }
+    m_bridgeCache = std::move(cache);
+}
+
 bool CellArena::has(CellId c, SlotId s) const
 {
     if (!alive(c) || s == kNullSlot) return false;
     for (const auto& e : record(c).slots) {
         if (e.slot == s) return !e.val.isEmpty();
+    }
+    int bi = bridgeSlotIndex(s);
+    if (bi >= 0 && record(c).type == m_tPixel) {
+        CellId gridCell = get(c, m_sSceneOwner).asRef();
+        int idx         = static_cast<int>(get(c, m_sIndex).asInt(-1));
+        if (gridCell != kNullCell && idx >= 0) {
+            ensureBridgeCache(gridCell);
+            if (static_cast<size_t>(idx) < m_bridgeCache->slots.size()) {
+                return m_bridgeCache->slots[static_cast<size_t>(idx)][static_cast<size_t>(bi)] >= 0;
+            }
+        }
     }
     return false;
 }
@@ -323,6 +400,18 @@ Val CellArena::get(CellId c, SlotId s) const
     if (!alive(c) || s == kNullSlot) return Val::empty();
     for (const auto& e : record(c).slots) {
         if (e.slot == s) return e.val;
+    }
+    int bi = bridgeSlotIndex(s);
+    if (bi >= 0 && record(c).type == m_tPixel) {
+        CellId gridCell = get(c, m_sSceneOwner).asRef();
+        int idx         = static_cast<int>(get(c, m_sIndex).asInt(-1));
+        if (gridCell != kNullCell && idx >= 0) {
+            ensureBridgeCache(gridCell);
+            if (static_cast<size_t>(idx) < m_bridgeCache->slots.size()) {
+                int8_t v = m_bridgeCache->slots[static_cast<size_t>(idx)][static_cast<size_t>(bi)];
+                if (v >= 0) return Val::makeInt(v);
+            }
+        }
     }
     return Val::empty();
 }
@@ -347,6 +436,10 @@ void CellArena::set(CellId c, SlotId s, Val v)
         m_journal.push_back(UndoEntry { UndoEntry::SlotChange, c, s, std::move(prev), true, {} });
     }
     auto& vec = mutableRecord(c).slots;
+    if (record(c).type == m_tPixel && s == m_sColor) {
+        ++m_gridPixelEpoch;
+        m_perceptsStale = true;
+    }
     for (auto& e : vec) {
         if (e.slot == s) {
             e.val = std::move(v);
@@ -374,6 +467,10 @@ void CellArena::erase(CellId c, SlotId s)
         m_journal.push_back(UndoEntry { UndoEntry::SlotChange, c, s, std::move(prev), true, {} });
     }
     auto& vec = mutableRecord(c).slots;
+    if (record(c).type == m_tPixel && s == m_sColor) {
+        ++m_gridPixelEpoch;
+        m_perceptsStale = true;
+    }
     vec.erase(std::remove_if(vec.begin(), vec.end(), [s](const SlotEntry& e) { return e.slot == s; }), vec.end());
     ++m_epoch;
 }
@@ -642,6 +739,8 @@ CellId CellArena::loadGrid(const GridData& g, ParseMode mode, bool enrich, int f
     if (!has(m_env, "input")) {
         set(m_env, "input", Val::makeRef(grid));
     }
+    ++m_sceneVersion;
+    m_perceptsStale = false;
 
     if (enrich && w > 0 && h > 0) {
         enrichGridPercepts(grid, mode);
@@ -665,33 +764,7 @@ void CellArena::enrichGridPercepts(CellId gridCell, ParseMode mode)
     constexpr int kDy[8] = { 0, 0, 1, -1, 1, 1, -1, -1 };
     int dirs             = (mode == ParseMode::Parts4) ? 4 : 8;
     bool multi           = (mode == ParseMode::Multi8);
-
-    auto connect = [&](int dx, int dy, const char* slot) {
-        auto inside = [=](int x, int y) { return x >= 0 && y >= 0 && x < w && y < h; };
-        for (int j = 0; j < h; ++j)
-            for (int i = 0; i < w; ++i) {
-                if (inside(i - dx, j - dy))
-                    continue;
-                int last = bg;
-                for (int x = i, y = j; inside(x, y); x += dx, y += dy) {
-                    if (g[y][x] == bg)
-                        continue;
-                    if (last == g[y][x]) {
-                        for (int u = x - dx, v = y - dy; inside(u, v) && g[v][u] == bg; u -= dx, v -= dy) {
-                            auto px = pxSet.items[v * w + u];
-                            set(px, slot, Val::makeInt(last));
-                            if (!has(px, "bridgeColor"))
-                                set(px, "bridgeColor", Val::makeInt(last));
-                        }
-                    }
-                    last = g[y][x];
-                }
-            }
-    };
-    connect(1, 0, "rowBridge");
-    connect(0, 1, "columnBridge");
-    connect(1, 1, "diagonalBridge");
-    connect(1, -1, "antiDiagonalBridge");
+    m_perceptsStale      = false;
     std::vector<int> objAt(static_cast<size_t>(w * h), -1);
     std::vector<CellId> objCells;
 
@@ -1707,12 +1780,14 @@ OpPtr OpNode::stepObject(ExprPtr objExpr, ExprPtr dxExpr, ExprPtr dyExpr, EdgePo
     return n;
 }
 
-OpPtr OpNode::overlayPanels(Reduction reduction, int bg)
+OpPtr OpNode::overlayPanels(Reduction reduction, int transparentBg, int outputBg, OverlapPolicy overlap)
 {
     auto op       = std::make_shared<OpNode>();
     op->kind      = OpKind::OverlayPanels;
     op->reduction = reduction;
-    op->e1        = ExprNode::litInt(bg);
+    op->overlap   = overlap;
+    op->e1        = ExprNode::litInt(transparentBg);
+    op->e2        = ExprNode::litInt(outputBg);
     return op;
 }
 
@@ -1934,14 +2009,10 @@ bool evalPred(CellArena& arena, const PredPtr& p, const BindMap& vars)
 bool containsNonSnapshotSceneReplacement(const OpPtr& op)
 {
     if (!op) return false;
+    if (const auto* ad = findDomainAdapter(op->kind)) {
+        return !ad->snapshotSafe;
+    }
     switch (op->kind) {
-    case OpKind::OverlayPanels:
-    case OpKind::StampAtAnchor:
-    case OpKind::FillRegionFromSeed:
-    case OpKind::CropToCell:
-    case OpKind::StringAppend:
-    case OpKind::StringReplace:
-        return true;
     case OpKind::Seq:
         for (const auto& s : op->steps) {
             if (containsNonSnapshotSceneReplacement(s)) return true;
@@ -1990,26 +2061,35 @@ bool transformGrid(CellArena& arena, const OpPtr& op, const BindMap& vars)
         int pw = get(panels.front(), "width"), ph = get(panels.front(), "height");
         if (pw <= 0 || ph <= 0 || pw > w || ph > h)
             return false;
-        int color = static_cast<int>(evalExpr(arena, op->e1, vars).asInt(-1));
-        if (color >= 0)
-            bg = color;
-        out.assign(ph, std::vector<int>(pw, bg));
+        int transparent = static_cast<int>(evalExpr(arena, op->e1, vars).asInt(-1));
+        if (transparent < 0)
+            transparent = bg;
+        int outBg = static_cast<int>(evalExpr(arena, op->e2, vars).asInt(-1));
+        if (outBg < 0)
+            outBg = transparent;
+        out.assign(ph, std::vector<int>(pw, outBg));
         for (auto p : panels) {
             if (get(p, "width") != pw || get(p, "height") != ph || !inside(get(p, "left"), get(p, "top")) || !inside(get(p, "left") + pw - 1, get(p, "top") + ph - 1))
                 return false;
         }
         for (int y = 0; y < ph; ++y)
             for (int x = 0; x < pw; ++x) {
-                int ink = bg, count = 0;
+                int ink = outBg, count = 0;
                 bool first = false;
                 for (auto p : panels) {
                     int c = g[get(p, "top") + y][get(p, "left") + x];
-                    if (c == bg)
+                    if (c == transparent)
                         continue;
                     if (p == panels.front())
                         first = true;
-                    if (count++ == 0)
+                    if (count == 0) {
                         ink = c;
+                    } else if (op->overlap == OverlapPolicy::Last) {
+                        ink = c;
+                    } else if (op->overlap == OverlapPolicy::ConflictFail && ink != c) {
+                        return false;
+                    }
+                    ++count;
                 }
                 bool keep = false;
                 switch (op->reduction) {
@@ -2152,6 +2232,194 @@ bool transformGrid(CellArena& arena, const OpPtr& op, const BindMap& vars)
     return true;
 }
 
+bool execCropAdapter(CellArena& arena, const OpPtr& op, const BindMap& vars)
+{
+    Val boxV = evalExpr(arena, op->e1, vars);
+    if (boxV.kind != ValKind::Ref) return false;
+    CellId box = boxV.asRef();
+    auto cur   = arena.extractGrid();
+    if (!cur) return false;
+    int x0 = static_cast<int>(arena.get(box, "left").asInt(-1));
+    int y0 = static_cast<int>(arena.get(box, "top").asInt(-1));
+    int x1 = static_cast<int>(arena.get(box, "right").asInt(-1));
+    int y1 = static_cast<int>(arena.get(box, "bottom").asInt(-1));
+    if (op->inner) {
+        ++x0;
+        ++y0;
+        --x1;
+        --y1;
+    }
+    int h = static_cast<int>(cur->size());
+    int w = static_cast<int>((*cur)[0].size());
+    if (x0 < 0 || y0 < 0 || x1 >= w || y1 >= h || x0 > x1 || y0 > y1) return false;
+
+    GridData sub(static_cast<size_t>(y1 - y0 + 1), std::vector<int>(static_cast<size_t>(x1 - x0 + 1), 0));
+    for (int y = y0; y <= y1; ++y) {
+        for (int x = x0; x <= x1; ++x) {
+            sub[static_cast<size_t>(y - y0)][static_cast<size_t>(x - x0)] = (*cur)[static_cast<size_t>(y)][static_cast<size_t>(x)];
+        }
+    }
+    arena.loadGrid(sub, static_cast<ParseMode>(op->maxSteps), true, static_cast<int>(arena.get(arena.activeScene(), "forcedBg").asInt(-1)));
+    return true;
+}
+
+bool execStepAdapter(CellArena& arena, const OpPtr& op, const BindMap& vars)
+{
+    Val oV  = evalExpr(arena, op->e1, vars);
+    Val dxV = evalExpr(arena, op->e2, vars);
+    Val dyV = evalExpr(arena, op->e3, vars);
+    if (oV.kind != ValKind::Ref || dxV.isEmpty() || dyV.isEmpty()) return false;
+    CellId obj  = oV.asRef();
+    CellId grid = arena.activeScene();
+    if (arena.isInputCell(obj) || !arena.alive(obj) || !arena.alive(grid) || arena.typeName(arena.typeOf(grid)) != "Grid")
+        return false;
+    int w  = static_cast<int>(arena.get(grid, "width").asInt(0));
+    int h  = static_cast<int>(arena.get(grid, "height").asInt(0));
+    int bg = static_cast<int>(arena.get(grid, "bg").asInt(0));
+    int dx = static_cast<int>(dxV.asInt());
+    int dy = static_cast<int>(dyV.asInt());
+    if (dx == 0 && dy == 0) return true;
+
+    Val gPxs = arena.get(grid, "pixels");
+    Val oPxs = arena.get(obj, "pixels");
+    if (gPxs.kind != ValKind::Set || oPxs.kind != ValKind::Set || oPxs.items.empty()) return false;
+
+    if (op->edge == EdgePolicy::Bounce) {
+        bool flipX = false, flipY = false;
+        for (CellId px : oPxs.items) {
+            int nx = static_cast<int>(arena.get(px, "x").asInt()) + dx;
+            int ny = static_cast<int>(arena.get(px, "y").asInt()) + dy;
+            if (nx < 0 || nx >= w) flipX = true;
+            if (ny < 0 || ny >= h) flipY = true;
+        }
+        if (flipX) {
+            dx = -dx;
+            if (arena.has(obj, "dx")) arena.set(obj, "dx", Val::makeInt(dx));
+        }
+        if (flipY) {
+            dy = -dy;
+            if (arena.has(obj, "dy")) arena.set(obj, "dy", Val::makeInt(dy));
+        }
+    }
+
+    std::set<CellId> selfSet(oPxs.items.begin(), oPxs.items.end());
+    struct DestPx
+    {
+        CellId dest;
+        int x;
+        int y;
+        int col;
+    };
+    std::vector<DestPx> nextPxs;
+    nextPxs.reserve(oPxs.items.size());
+
+    int paintOverride = -1;
+    if (op->e4) {
+        Val sc = evalExpr(arena, op->e4, vars);
+        if (!sc.isEmpty()) paintOverride = static_cast<int>(sc.asInt(-1));
+    }
+
+    for (CellId px : oPxs.items) {
+        int x  = static_cast<int>(arena.get(px, "x").asInt());
+        int y  = static_cast<int>(arena.get(px, "y").asInt());
+        int c  = paintOverride >= 0 ? paintOverride : static_cast<int>(arena.get(px, "color").asInt());
+        int nx = x + dx;
+        int ny = y + dy;
+        if (op->edge == EdgePolicy::Wrap) {
+            nx = ((nx % w) + w) % w;
+            ny = ((ny % h) + h) % h;
+        } else if (nx < 0 || ny < 0 || nx >= w || ny >= h) {
+            return true;
+        }
+        CellId dest = gPxs.items[static_cast<size_t>(ny * w + nx)];
+        if (!selfSet.contains(dest) && static_cast<int>(arena.get(dest, "color").asInt()) != bg) {
+            return true;
+        }
+        nextPxs.push_back(DestPx { dest, nx, ny, c });
+    }
+
+    bool leaveTrail = (op->e4 != nullptr);
+    if (!leaveTrail) {
+        for (CellId px : oPxs.items) {
+            arena.set(px, "color", Val::makeInt(bg));
+            arena.erase(px, "owner");
+        }
+    }
+    std::vector<CellId> newSet;
+    newSet.reserve(nextPxs.size());
+    int x0 = w, y0 = h, x1 = -1, y1 = -1;
+    for (const auto& np : nextPxs) {
+        arena.set(np.dest, "color", Val::makeInt(np.col));
+        arena.set(np.dest, "owner", Val::makeRef(obj));
+        newSet.push_back(np.dest);
+        x0 = std::min(x0, np.x);
+        y0 = std::min(y0, np.y);
+        x1 = std::max(x1, np.x);
+        y1 = std::max(y1, np.y);
+    }
+    arena.set(obj, "pixels", Val::makeSet(std::move(newSet)));
+    arena.set(obj, "left", Val::makeInt(x0));
+    arena.set(obj, "top", Val::makeInt(y0));
+    arena.set(obj, "right", Val::makeInt(x1));
+    arena.set(obj, "bottom", Val::makeInt(y1));
+    if (paintOverride >= 0) arena.set(obj, "color", Val::makeInt(paintOverride));
+    return true;
+}
+
+bool execStringAppendAdapter(CellArena& arena, const OpPtr& op, const BindMap& vars)
+{
+    Val chV = evalExpr(arena, op->e1, vars);
+    if (chV.isEmpty()) return false;
+    CellId strCell = arena.activeScene();
+    if (!arena.alive(strCell) || arena.typeName(arena.typeOf(strCell)) != "String") return false;
+    Val syms                = arena.get(strCell, "symbols");
+    std::vector<CellId> vec = (syms.kind == ValKind::Set) ? syms.items : std::vector<CellId> {};
+    CellId sym              = arena.create("Symbol");
+    arena.set(sym, "sceneOwner", Val::makeRef(strCell));
+    arena.set(sym, "ch", Val::makeInt(chV.asInt()));
+    arena.set(sym, "index", Val::makeInt(static_cast<int64_t>(vec.size())));
+    if (!vec.empty()) {
+        arena.set(sym, "prev", Val::makeRef(vec.back()));
+        arena.set(vec.back(), "next", Val::makeRef(sym));
+    }
+    vec.push_back(sym);
+    arena.set(strCell, "length", Val::makeInt(static_cast<int64_t>(vec.size())));
+    arena.set(strCell, "symbols", Val::makeSet(std::move(vec)));
+    return true;
+}
+
+bool execStringReplaceAdapter(CellArena& arena, const OpPtr& op, const BindMap&)
+{
+    auto cur = arena.extractString();
+    if (!cur || op->name.empty()) return false;
+    size_t pos = cur->find(op->name);
+    if (pos == std::string::npos) return true;
+    std::string updated = *cur;
+    updated.replace(pos, op->name.size(), op->strArg);
+    arena.loadString(updated);
+    return true;
+}
+
+bool execDomainAdapter(CellArena& arena, const OpPtr& op, const BindMap& vars)
+{
+    switch (op->kind) {
+    case OpKind::CropToCell:
+        return execCropAdapter(arena, op, vars);
+    case OpKind::StepObject:
+        return execStepAdapter(arena, op, vars);
+    case OpKind::OverlayPanels:
+    case OpKind::StampAtAnchor:
+    case OpKind::FillRegionFromSeed:
+        return transformGrid(arena, op, vars);
+    case OpKind::StringAppend:
+        return execStringAppendAdapter(arena, op, vars);
+    case OpKind::StringReplace:
+        return execStringReplaceAdapter(arena, op, vars);
+    default:
+        return false;
+    }
+}
+
 bool execOp(CellArena& arena, const OpPtr& op, const BindMap& vars, int& ticksLeft, SnapshotCollector* collector = nullptr)
 {
     if (!op) return true;
@@ -2262,6 +2530,11 @@ bool execOp(CellArena& arena, const OpPtr& op, const BindMap& vars, int& ticksLe
             return false;
         }
 
+        bool outerTrack  = arena.isTrackingWrites();
+        auto outerWrites = outerTrack ? arena.takeWrites() : std::vector<std::pair<CellId, SlotId>> {};
+        if (outerTrack)
+            arena.stopTrackWrites();
+
         CellArena snapshot = arena;
         preallocateEnvMapTargets(snapshot, op->body);
         size_t baseMax           = snapshot.cellCount();
@@ -2277,7 +2550,10 @@ bool execOp(CellArena& arena, const OpPtr& op, const BindMap& vars, int& ticksLe
             BindMap sub      = vars;
             sub[op->name]    = Val::makeRef(c);
             SnapshotCollector localCol;
-            if (!execOp(branch, op->body, sub, ticksLeft, &localCol)) return false;
+            if (!execOp(branch, op->body, sub, ticksLeft, &localCol)) {
+                if (outerTrack) arena.resumeTrackWrites(std::move(outerWrites));
+                return false;
+            }
 
             std::map<std::pair<CellId, int64_t>, Val> iterMaps;
             for (const auto& [mId, mKey, mVal] : localCol.mapWrites) {
@@ -2286,7 +2562,10 @@ bool execOp(CellArena& arena, const OpPtr& op, const BindMap& vars, int& ticksLe
             for (const auto& [mk, mv] : iterMaps) {
                 auto it = mergedMaps.find(mk);
                 if (it != mergedMaps.end() && it->second != mv) {
-                    if (op->order.kind == OrderKind::StrictConflictFree) return false;
+                    if (op->order.kind == OrderKind::StrictConflictFree) {
+                        if (outerTrack) arena.resumeTrackWrites(std::move(outerWrites));
+                        return false;
+                    }
                     it->second = mv;
                 } else {
                     mergedMaps[mk] = mv;
@@ -2299,14 +2578,18 @@ bool execOp(CellArena& arena, const OpPtr& op, const BindMap& vars, int& ticksLe
                 auto val         = branch.get(cid, slot);
                 auto [it, fresh] = mergedSlots.try_emplace({ cid, slot }, val);
                 if (!fresh && it->second != val) {
-                    if (op->order.kind == OrderKind::StrictConflictFree)
+                    if (op->order.kind == OrderKind::StrictConflictFree) {
+                        if (outerTrack) arena.resumeTrackWrites(std::move(outerWrites));
                         return false;
+                    }
                     it->second = val;
                 }
             }
         }
 
         arena = std::move(snapshot);
+        if (outerTrack)
+            arena.resumeTrackWrites(std::move(outerWrites));
         for (const auto& [key, val] : mergedSlots) {
             arena.set(key.first, key.second, val);
         }
@@ -2326,7 +2609,13 @@ bool execOp(CellArena& arena, const OpPtr& op, const BindMap& vars, int& ticksLe
     }
 
     case OpKind::Repeat: {
-        int limit = std::max(0, op->maxSteps);
+        int limit = op->maxSteps;
+        if (limit <= 0) {
+            CellId grid = arena.activeScene();
+            int w       = static_cast<int>(arena.get(grid, "width").asInt(1));
+            int h       = static_cast<int>(arena.get(grid, "height").asInt(1));
+            limit       = std::min(256, std::max(1, std::max(w, h) * 2 + 2));
+        }
         for (int step = 0; step < limit; ++step) {
             if (!evalPred(arena, op->cond, vars)) break;
             if (vars.trace)
@@ -2346,173 +2635,8 @@ bool execOp(CellArena& arena, const OpPtr& op, const BindMap& vars, int& ticksLe
         return true;
     }
 
-    case OpKind::OverlayPanels:
-    case OpKind::StampAtAnchor:
-    case OpKind::FillRegionFromSeed:
-        return transformGrid(arena, op, vars);
-    case OpKind::CropToCell: {
-        Val boxV = evalExpr(arena, op->e1, vars);
-        if (boxV.kind != ValKind::Ref) return false;
-        CellId box = boxV.asRef();
-        auto cur   = arena.extractGrid();
-        if (!cur) return false;
-        int x0 = static_cast<int>(arena.get(box, "left").asInt(-1));
-        int y0 = static_cast<int>(arena.get(box, "top").asInt(-1));
-        int x1 = static_cast<int>(arena.get(box, "right").asInt(-1));
-        int y1 = static_cast<int>(arena.get(box, "bottom").asInt(-1));
-        if (op->inner) {
-            ++x0;
-            ++y0;
-            --x1;
-            --y1;
-        }
-        int h  = static_cast<int>(cur->size());
-        int w  = static_cast<int>((*cur)[0].size());
-        if (x0 < 0 || y0 < 0 || x1 >= w || y1 >= h || x0 > x1 || y0 > y1) return false;
-
-        GridData sub(static_cast<size_t>(y1 - y0 + 1), std::vector<int>(static_cast<size_t>(x1 - x0 + 1), 0));
-        for (int y = y0; y <= y1; ++y) {
-            for (int x = x0; x <= x1; ++x) {
-                sub[static_cast<size_t>(y - y0)][static_cast<size_t>(x - x0)] = (*cur)[static_cast<size_t>(y)][static_cast<size_t>(x)];
-            }
-        }
-        arena.loadGrid(sub, static_cast<ParseMode>(op->maxSteps), true, static_cast<int>(arena.get(arena.activeScene(), "forcedBg").asInt(-1)));
-        return true;
-    }
-
-    case OpKind::StepObject: {
-        Val oV  = evalExpr(arena, op->e1, vars);
-        Val dxV = evalExpr(arena, op->e2, vars);
-        Val dyV = evalExpr(arena, op->e3, vars);
-        if (oV.kind != ValKind::Ref || dxV.isEmpty() || dyV.isEmpty()) return false;
-        CellId obj  = oV.asRef();
-        CellId grid = arena.activeScene();
-        if (arena.isInputCell(obj) || !arena.alive(obj) || !arena.alive(grid) || arena.typeName(arena.typeOf(grid)) != "Grid")
-            return false;
-        int w  = static_cast<int>(arena.get(grid, "width").asInt(0));
-        int h  = static_cast<int>(arena.get(grid, "height").asInt(0));
-        int bg = static_cast<int>(arena.get(grid, "bg").asInt(0));
-        int dx = static_cast<int>(dxV.asInt());
-        int dy = static_cast<int>(dyV.asInt());
-        if (dx == 0 && dy == 0) return true;
-
-        Val gPxs = arena.get(grid, "pixels");
-        Val oPxs = arena.get(obj, "pixels");
-        if (gPxs.kind != ValKind::Set || oPxs.kind != ValKind::Set || oPxs.items.empty()) return false;
-
-        if (op->edge == EdgePolicy::Bounce) {
-            bool flipX = false, flipY = false;
-            for (CellId px : oPxs.items) {
-                int nx = static_cast<int>(arena.get(px, "x").asInt()) + dx;
-                int ny = static_cast<int>(arena.get(px, "y").asInt()) + dy;
-                if (nx < 0 || nx >= w) flipX = true;
-                if (ny < 0 || ny >= h) flipY = true;
-            }
-            if (flipX) {
-                dx = -dx;
-                if (arena.has(obj, "dx")) arena.set(obj, "dx", Val::makeInt(dx));
-            }
-            if (flipY) {
-                dy = -dy;
-                if (arena.has(obj, "dy")) arena.set(obj, "dy", Val::makeInt(dy));
-            }
-        }
-
-        std::set<CellId> selfSet(oPxs.items.begin(), oPxs.items.end());
-        struct DestPx
-        {
-            CellId dest;
-            int x;
-            int y;
-            int col;
-        };
-        std::vector<DestPx> nextPxs;
-        nextPxs.reserve(oPxs.items.size());
-
-        int paintOverride = -1;
-        if (op->e4) {
-            Val sc = evalExpr(arena, op->e4, vars);
-            if (!sc.isEmpty()) paintOverride = static_cast<int>(sc.asInt(-1));
-        }
-
-        for (CellId px : oPxs.items) {
-            int x  = static_cast<int>(arena.get(px, "x").asInt());
-            int y  = static_cast<int>(arena.get(px, "y").asInt());
-            int c  = paintOverride >= 0 ? paintOverride : static_cast<int>(arena.get(px, "color").asInt());
-            int nx = x + dx;
-            int ny = y + dy;
-            if (op->edge == EdgePolicy::Wrap) {
-                nx = ((nx % w) + w) % w;
-                ny = ((ny % h) + h) % h;
-            } else if (nx < 0 || ny < 0 || nx >= w || ny >= h) {
-                return true;
-            }
-            CellId dest = gPxs.items[static_cast<size_t>(ny * w + nx)];
-            if (!selfSet.contains(dest) && static_cast<int>(arena.get(dest, "color").asInt()) != bg) {
-                return true;
-            }
-            nextPxs.push_back(DestPx { dest, nx, ny, c });
-        }
-
-        bool leaveTrail = (op->e4 != nullptr);
-        if (!leaveTrail) {
-            for (CellId px : oPxs.items) {
-                arena.set(px, "color", Val::makeInt(bg));
-                arena.erase(px, "owner");
-            }
-        }
-        std::vector<CellId> newSet;
-        newSet.reserve(nextPxs.size());
-        int x0 = w, y0 = h, x1 = -1, y1 = -1;
-        for (const auto& np : nextPxs) {
-            arena.set(np.dest, "color", Val::makeInt(np.col));
-            arena.set(np.dest, "owner", Val::makeRef(obj));
-            newSet.push_back(np.dest);
-            x0 = std::min(x0, np.x);
-            y0 = std::min(y0, np.y);
-            x1 = std::max(x1, np.x);
-            y1 = std::max(y1, np.y);
-        }
-        arena.set(obj, "pixels", Val::makeSet(std::move(newSet)));
-        arena.set(obj, "left", Val::makeInt(x0));
-        arena.set(obj, "top", Val::makeInt(y0));
-        arena.set(obj, "right", Val::makeInt(x1));
-        arena.set(obj, "bottom", Val::makeInt(y1));
-        if (paintOverride >= 0) arena.set(obj, "color", Val::makeInt(paintOverride));
-        return true;
-    }
-
-    case OpKind::StringAppend: {
-        Val chV = evalExpr(arena, op->e1, vars);
-        if (chV.isEmpty()) return false;
-        CellId strCell = arena.activeScene();
-        if (!arena.alive(strCell) || arena.typeName(arena.typeOf(strCell)) != "String") return false;
-        Val syms                = arena.get(strCell, "symbols");
-        std::vector<CellId> vec = (syms.kind == ValKind::Set) ? syms.items : std::vector<CellId> {};
-        CellId sym              = arena.create("Symbol");
-        arena.set(sym, "sceneOwner", Val::makeRef(strCell));
-        arena.set(sym, "ch", Val::makeInt(chV.asInt()));
-        arena.set(sym, "index", Val::makeInt(static_cast<int64_t>(vec.size())));
-        if (!vec.empty()) {
-            arena.set(sym, "prev", Val::makeRef(vec.back()));
-            arena.set(vec.back(), "next", Val::makeRef(sym));
-        }
-        vec.push_back(sym);
-        arena.set(strCell, "length", Val::makeInt(static_cast<int64_t>(vec.size())));
-        arena.set(strCell, "symbols", Val::makeSet(std::move(vec)));
-        return true;
-    }
-
-    case OpKind::StringReplace: {
-        auto cur = arena.extractString();
-        if (!cur || op->name.empty()) return false;
-        size_t pos = cur->find(op->name);
-        if (pos == std::string::npos) return true;
-        std::string updated = *cur;
-        updated.replace(pos, op->name.size(), op->strArg);
-        arena.loadString(updated);
-        return true;
-    }
+    default:
+        return execDomainAdapter(arena, op, vars);
     }
     return false;
 }
@@ -2575,6 +2699,7 @@ CellId materializeOp(CellArena& arena, const OpPtr& op)
     arena.set(c, "strArgSym", Val::makeInt(arena.internText(op->strArg)));
     arena.set(c, "maxSteps", Val::makeInt(op->maxSteps));
     arena.set(c, "reduction", Val::makeInt(static_cast<int>(op->reduction)));
+    arena.set(c, "overlap", Val::makeInt(static_cast<int>(op->overlap)));
     arena.set(c, "eraseSource", Val::makeBool(op->eraseSource));
     arena.set(c, "enclosedOnly", Val::makeBool(op->enclosedOnly));
     arena.set(c, "refreshScene", Val::makeBool(op->refreshScene));
@@ -2662,6 +2787,7 @@ OpPtr reconstructOp(const CellArena& arena, CellId c)
     n->refreshScene = arena.get(c, "refreshScene").asBool();
     n->inner = arena.get(c, "inner").asBool();
     n->reduction      = static_cast<Reduction>(arena.get(c, "reduction").asInt());
+    n->overlap        = static_cast<OverlapPolicy>(arena.get(c, "overlap").asInt());
     n->edge           = static_cast<EdgePolicy>(arena.get(c, "edge").asInt());
     n->order.kind     = static_cast<OrderKind>(arena.get(c, "orderKind").asInt());
     n->order.slotName = arena.getText(static_cast<uint32_t>(arena.get(c, "orderSlotSym").asInt()));
@@ -2736,16 +2862,15 @@ double opCost(const OpPtr& op)
     case OpKind::If: return 0.9 + predCost(op->cond) + opCost(op->body) + opCost(op->alt);
     case OpKind::For: return 1.1 + (op->query.scope == QueryScope::ActiveScene ? 0.0 : 0.3) + predCost(op->query.where) + opCost(op->body);
     case OpKind::Repeat: return 1.2 + predCost(op->cond) + opCost(op->body);
-    case OpKind::OverlayPanels:
-    case OpKind::StampAtAnchor:
-    case OpKind::FillRegionFromSeed:
-        return 2.0 + exprCost(op->e1) + exprCost(op->e2) + predCost(op->cond);
-    case OpKind::CropToCell: return 1.1 + exprCost(op->e1);
-    case OpKind::StepObject: return 1.1 + exprCost(op->e1) + exprCost(op->e2) + exprCost(op->e3) + exprCost(op->e4);
-    case OpKind::StringAppend: return 0.8 + exprCost(op->e1);
-    case OpKind::StringReplace: return 1.0 + 0.2 * static_cast<double>(op->name.size() + op->strArg.size());
+    default:
+        if (const auto* ad = findDomainAdapter(op->kind)) {
+            if (op->kind == OpKind::StringReplace) {
+                return ad->baseCost + 0.2 * static_cast<double>(op->name.size() + op->strArg.size());
+            }
+            return ad->baseCost + exprCost(op->e1) + exprCost(op->e2) + exprCost(op->e3) + exprCost(op->e4) + predCost(op->cond);
+        }
+        return 1.0;
     }
-    return 1.0;
 }
 
 std::string fmtScopePrefix(const QueryNode& q)
@@ -2821,8 +2946,10 @@ std::string fmtOp(const OpPtr& op)
     case OpKind::If: return "IF(" + fmtPred(op->cond) + ") THEN " + fmtOp(op->body) + (op->alt ? " ELSE " + fmtOp(op->alt) : "");
     case OpKind::For: return "FOR(" + op->name + " in " + fmtScopePrefix(op->query) + op->query.typeName + " where " + fmtPred(op->query.where) + ") { " + fmtOp(op->body) + " }";
     case OpKind::Repeat: return "REPEAT(max=" + std::to_string(op->maxSteps) + ", while " + fmtPred(op->cond) + ") { " + fmtOp(op->body) + " }";
-    case OpKind::OverlayPanels:
-        return "OVERLAY(" + std::to_string(static_cast<int>(op->reduction)) + ", " + fmtExpr(op->e1) + ")";
+    case OpKind::OverlayPanels: {
+        static const char* kOv[] = { "first", "last", "conflict" };
+        return "OVERLAY(" + std::to_string(static_cast<int>(op->reduction)) + ", t=" + fmtExpr(op->e1) + ", bg=" + fmtExpr(op->e2) + ", " + kOv[static_cast<int>(op->overlap)] + ")";
+    }
     case OpKind::StampAtAnchor:
         return "STAMP(" + fmtExpr(op->e1) + ", " + fmtExpr(op->e2) + (op->eraseSource ? ", erase)" : ")");
     case OpKind::FillRegionFromSeed:
@@ -3052,6 +3179,7 @@ nlohmann::json opToJson(const OpPtr& op)
     case OpKind::StampAtAnchor:
     case OpKind::FillRegionFromSeed:
         j["reduction"] = static_cast<int>(op->reduction);
+        j["overlap"] = static_cast<int>(op->overlap);
         j["eraseSource"] = op->eraseSource;
         j["enclosedOnly"] = op->enclosedOnly;
         j["e1"]        = exprToJson(op->e1);
@@ -3128,8 +3256,9 @@ OpPtr opFromJson(const nlohmann::json& j)
     case OpKind::OverlayPanels:
     case OpKind::StampAtAnchor:
     case OpKind::FillRegionFromSeed:
-        n->reduction = static_cast<Reduction>(j.value("reduction", 0));
-        n->eraseSource = j.value("eraseSource", false);
+        n->reduction    = static_cast<Reduction>(j.value("reduction", 0));
+        n->overlap      = static_cast<OverlapPolicy>(j.value("overlap", 0));
+        n->eraseSource  = j.value("eraseSource", false);
         n->enclosedOnly = j.value("enclosedOnly",false);
         n->e1        = exprFromJson(j.at("e1"));
         n->e2        = exprFromJson(j.at("e2"));
@@ -3232,6 +3361,10 @@ bool checkOpNative(const OpPtr& op, std::string* reason)
     case OpKind::If:
         return checkPredNative(op->cond, reason) && checkOpNative(op->body, reason) && (!op->alt || checkOpNative(op->alt, reason));
     case OpKind::Repeat:
+        if (op->maxSteps <= 0) {
+            if (reason) *reason = "InputDerivedRepeatBound";
+            return false;
+        }
         return checkPredNative(op->cond, reason) && checkOpNative(op->body, reason);
     case OpKind::Seq:
         if (op->steps.empty()) {
@@ -3248,29 +3381,55 @@ bool checkOpNative(const OpPtr& op, std::string* reason)
     case OpKind::For:
         if (reason) *reason = "OpKind::For";
         return false;
-    case OpKind::OverlayPanels:
-    case OpKind::StampAtAnchor:
-    case OpKind::FillRegionFromSeed:
-        if (reason)
-            *reason = "Grid transformation";
-        return false;
-    case OpKind::CropToCell:
-        if (reason) *reason = "OpKind::CropToCell";
-        return false;
-    case OpKind::StepObject:
-        if (reason) *reason = "OpKind::StepObject";
-        return false;
-    case OpKind::StringAppend:
-        if (reason) *reason = "OpKind::StringAppend";
-        return false;
-    case OpKind::StringReplace:
-        if (reason) *reason = "OpKind::StringReplace";
+    default:
+        if (const auto* ad = findDomainAdapter(op->kind)) {
+            if (reason) *reason = std::string(ad->name);
+            return false;
+        }
         return false;
     }
     return false;
 }
 
 } // namespace
+
+bool isKernelOp(OpKind kind)
+{
+    switch (kind) {
+    case OpKind::Seq:
+    case OpKind::SetSlot:
+    case OpKind::EraseSlot:
+    case OpKind::MapSet:
+    case OpKind::If:
+    case OpKind::For:
+    case OpKind::Repeat:
+        return true;
+    default:
+        return false;
+    }
+}
+
+const std::vector<DomainAdapterSpec>& domainAdapters()
+{
+    static const std::vector<DomainAdapterSpec> kAdapters {
+        { OpKind::CropToCell, "Crop", "grid", { "Grid", "Object|Panel|Hole" }, { "Grid" }, "box within grid bounds", "replaces active scene with subgrid", true, false, 1.1, nullptr },
+        { OpKind::StepObject, "Step", "grid", { "Grid", "Object", "Int", "Int" }, { "Grid" }, "object alive in active grid", "moves object pixels in-place", false, true, 1.1, nullptr },
+        { OpKind::OverlayPanels, "Overlay", "grid", { "Grid", "Panel" }, { "Grid" }, ">=2 equal-sized panels", "replaces active scene with panel reduction", true, false, 2.0, nullptr },
+        { OpKind::StampAtAnchor, "Stamp", "grid", { "Grid", "Object", "Int" }, { "Grid" }, "non-conflicting anchor matches", "replaces active scene with stamped templates", true, false, 2.0, nullptr },
+        { OpKind::FillRegionFromSeed, "RegionFill", "grid", { "Grid", "Pixel" }, { "Grid" }, "unambiguous single-seed region", "replaces active scene with flooded regions", true, false, 2.0, nullptr },
+        { OpKind::StringAppend, "StringAppend", "string", { "String", "Int" }, { "String" }, "active scene is String", "appends Symbol cell", true, false, 0.8, nullptr },
+        { OpKind::StringReplace, "StringReplace", "string", { "String" }, { "String" }, "non-empty pattern", "replaces active String scene", true, false, 1.0, nullptr },
+    };
+    return kAdapters;
+}
+
+const DomainAdapterSpec* findDomainAdapter(OpKind kind)
+{
+    for (const auto& ad : domainAdapters()) {
+        if (ad.kind == kind) return &ad;
+    }
+    return nullptr;
+}
 
 CellId materializeProgramInArena(CellArena& arena, const OpProgram& prog)
 {
@@ -3299,12 +3458,27 @@ OpProgram reconstructProgramFromArena(const CellArena& arena, CellId progCell)
     return p;
 }
 
+bool exprContainsNewCell(const ExprPtr& e);
+bool predContainsNewCell(const PredPtr& p)
+{
+    if (!p) return false;
+    return exprContainsNewCell(p->lhs) || exprContainsNewCell(p->rhs) || exprContainsNewCell(p->extra) || predContainsNewCell(p->p1) || predContainsNewCell(p->p2);
+}
+bool exprContainsNewCell(const ExprPtr& e)
+{
+    if (!e) return false;
+    if (e->kind == ExprKind::NewCell) return true;
+    return exprContainsNewCell(e->lhs) || exprContainsNewCell(e->rhs) || predContainsNewCell(e->query.where);
+}
+
 bool matchesCell(const CellArena& arena, const PredPtr& pred, const std::string& var, CellId id)
 {
     if (!pred)
         return true;
     BindMap vars;
-    vars[var]          = Val::makeRef(id);
+    vars[var] = Val::makeRef(id);
+    if (!predContainsNewCell(pred))
+        return evalPred(const_cast<CellArena&>(arena), pred, vars);
     CellArena snapshot = arena;
     return evalPred(snapshot, pred, vars);
 }

@@ -194,6 +194,10 @@ public:
     size_t cellCount() const { return m_numCells > 1 ? m_numCells - 1 : 0; }
     size_t liveCount() const;
     uint64_t mutationEpoch() const { return m_epoch; }
+    uint64_t sceneVersion() const { return m_sceneVersion; }
+    bool perceptsValid() const { return !m_perceptsStale; }
+    uint64_t pageDetaches() const { return m_pageDetaches; }
+    void resetPageDetaches() { m_pageDetaches = 0; }
     size_t sharedPageCountWith(const CellArena& other) const;
 
     Checkpoint checkpoint();
@@ -241,6 +245,23 @@ public:
         m_trackWrites = true;
         m_writes.clear();
     }
+    bool isTrackingWrites() const { return m_trackWrites; }
+    void stopTrackWrites()
+    {
+        m_trackWrites = false;
+        m_writes.clear();
+    }
+    std::vector<std::pair<CellId, SlotId>> takeWrites()
+    {
+        auto w = std::move(m_writes);
+        m_writes.clear();
+        return w;
+    }
+    void resumeTrackWrites(std::vector<std::pair<CellId, SlotId>> prev)
+    {
+        m_trackWrites = true;
+        m_writes      = std::move(prev);
+    }
     const auto& writes() const { return m_writes; }
     void enrichGridPercepts(CellId gridCell, ParseMode mode = ParseMode::Parts4);
     std::optional<GridData> extractGrid(CellId gridCell = kNullCell) const;
@@ -269,21 +290,45 @@ private:
 
     using TypeBuckets = std::vector<std::vector<CellId>>;
 
+    struct BridgeCache
+    {
+        CellId grid           = kNullCell;
+        uint64_t sceneVersion = 0;
+        uint64_t pixelEpoch   = 0;
+        std::vector<std::array<int8_t, 5>> slots;
+    };
+
     void initStandardSymbols();
     const CellRecord& record(CellId c) const;
     CellRecord& mutableRecord(CellId c);
     TypeBuckets& mutableTypeBuckets();
+    int bridgeSlotIndex(SlotId s) const;
+    void ensureBridgeCache(CellId gridCell) const;
 
     std::shared_ptr<SymbolTable> m_symbols;
     std::vector<std::shared_ptr<Page>> m_pages;
     std::shared_ptr<TypeBuckets> m_byType;
-    size_t m_numCells = 0;
-    CellId m_env      = kNullCell;
-    uint64_t m_epoch  = 0;
-    bool m_trackWrites = false;
+    size_t m_numCells        = 0;
+    CellId m_env             = kNullCell;
+    uint64_t m_epoch         = 0;
+    uint64_t m_sceneVersion  = 0;
+    uint64_t m_gridPixelEpoch = 0;
+    bool m_perceptsStale     = false;
+    uint64_t m_pageDetaches  = 0;
+    bool m_trackWrites       = false;
     std::vector<std::pair<CellId, SlotId>> m_writes;
     bool m_journaling = false;
     std::vector<UndoEntry> m_journal;
+    mutable std::shared_ptr<const BridgeCache> m_bridgeCache;
+    TypeId m_tPixel          = kNullType;
+    SlotId m_sColor          = kNullSlot;
+    SlotId m_sIndex          = kNullSlot;
+    SlotId m_sSceneOwner     = kNullSlot;
+    SlotId m_sBridgeColor    = kNullSlot;
+    SlotId m_sRowBridge      = kNullSlot;
+    SlotId m_sColBridge      = kNullSlot;
+    SlotId m_sDiagBridge     = kNullSlot;
+    SlotId m_sAntiDiagBridge = kNullSlot;
 };
 
 struct ExprNode;
@@ -421,6 +466,13 @@ enum class Reduction : uint8_t
     Diff
 };
 
+enum class OverlapPolicy : uint8_t
+{
+    First = 0,
+    Last,
+    ConflictFail
+};
+
 struct OrderSpec
 {
     OrderKind kind = OrderKind::StrictConflictFree;
@@ -433,9 +485,10 @@ struct OpNode
     std::string name;
     std::string strArg;
     int maxSteps    = 32;
-    EdgePolicy edge = EdgePolicy::Stop;
-    Reduction reduction = Reduction::Or;
-    bool refreshScene = false;
+    EdgePolicy edge       = EdgePolicy::Stop;
+    Reduction reduction   = Reduction::Or;
+    OverlapPolicy overlap = OverlapPolicy::First;
+    bool refreshScene     = false;
     bool inner = false;
     bool eraseSource = false;
     bool enclosedOnly = false;
@@ -459,7 +512,7 @@ struct OpNode
     static OpPtr repeat(OpPtr stepOp, PredPtr guard, int maxSteps = 32);
     static OpPtr crop(ExprPtr boxCellExpr, ParseMode mode = ParseMode::Parts4);
     static OpPtr stepObject(ExprPtr objExpr, ExprPtr dxExpr, ExprPtr dyExpr, EdgePolicy edge = EdgePolicy::Stop, ExprPtr stampColor = nullptr);
-    static OpPtr overlayPanels(Reduction reduction, int bg = -1);
+    static OpPtr overlayPanels(Reduction reduction, int transparentBg = -1, int outputBg = -1, OverlapPolicy overlap = OverlapPolicy::First);
     static OpPtr stampAtAnchor(ExprPtr tmpl, ExprPtr color, bool eraseSource = false);
     static OpPtr fillRegionFromSeed(PredPtr wall, bool enclosedOnly);
     static OpPtr strAppend(ExprPtr chExpr);
@@ -478,6 +531,26 @@ enum class NativeSupport : uint8_t
     FullParity = 0,
     UnsupportedConstruct
 };
+
+bool isKernelOp(OpKind kind);
+
+struct DomainAdapterSpec
+{
+    OpKind kind = OpKind::CropToCell;
+    std::string_view name;
+    std::string_view domain;
+    std::vector<std::string_view> inputTypes;
+    std::vector<std::string_view> outputTypes;
+    std::string_view preconditions;
+    std::string_view observableEffects;
+    bool replacesScene = false;
+    bool snapshotSafe  = false;
+    double baseCost    = 1.0;
+    std::optional<OpPtr> (*decompose)(const OpPtr&) = nullptr;
+};
+
+const std::vector<DomainAdapterSpec>& domainAdapters();
+const DomainAdapterSpec* findDomainAdapter(OpKind kind);
 
 CellId materializeProgramInArena(CellArena& arena, const OpProgram& prog);
 OpProgram reconstructProgramFromArena(const CellArena& arena, CellId progCell);

@@ -123,6 +123,12 @@ void addCellGraphCommands(CLI::App& app)
                     rec["lopo_coverage"]        = tel.lopoCoverage;
                     rec["budget_exhausted"]     = tel.exhausted;
                     rec["depth"]                = tel.deepestRound;
+                    rec["page_detaches"]        = tel.pageDetaches;
+                    rec["parse_us"]             = tel.parseUs;
+                    rec["select_us"]            = tel.selectUs;
+                    rec["branch_us"]            = tel.branchUs;
+                    rec["hash_us"]              = tel.hashUs;
+                    rec["replay_us"]            = tel.replayUs;
                     rec["correct_rank"]         = 0;
 
                     totals["candidates_generated"] += tel.candidatesGenerated;

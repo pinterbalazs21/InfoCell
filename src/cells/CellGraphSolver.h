@@ -60,6 +60,34 @@ struct SynthTelemetry
     int lopoCoverage     = 0;
     int deepestRound     = 0;
     bool exhausted       = false;
+    uint64_t pageDetaches = 0;
+    int64_t parseUs       = 0;
+    int64_t selectUs      = 0;
+    int64_t branchUs      = 0;
+    int64_t hashUs        = 0;
+    int64_t replayUs      = 0;
+};
+
+enum class SearchDirection : uint8_t
+{
+    None = 0,
+    Forward,
+    Backward
+};
+
+struct SynthCapabilities
+{
+    bool allowOriginalInputScope = false;
+    bool allowForwardBindings    = false;
+    bool allowDemandBindings     = false;
+    bool allowTemplateBindings   = false;
+    bool matchedMaps             = false;
+    bool eraseInputOnCrop        = false;
+    SearchDirection direction    = SearchDirection::None;
+    int maxStates                = 64;
+    int maxForwardBinds          = 8;
+    int rounds                   = 3;
+    int beam                     = 6;
 };
 
 struct SynthConfig
@@ -73,6 +101,7 @@ struct SynthConfig
     bool matchedMaps    = false;
 };
 
+SynthCapabilities capabilitiesFor(const SynthConfig& cfg);
 const char* synthArmName(SynthArm arm);
 std::optional<SynthArm> parseSynthArm(std::string_view text);
 

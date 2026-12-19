@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <functional>
 #include <map>
@@ -11,6 +12,37 @@
 #include <tuple>
 
 namespace infocell::cells::graph {
+
+SynthCapabilities capabilitiesFor(const SynthConfig& cfg)
+{
+    SynthCapabilities caps;
+    caps.matchedMaps     = cfg.matchedMaps;
+    caps.maxStates       = cfg.maxStates;
+    caps.maxForwardBinds = cfg.maxForwardBinds;
+    caps.rounds          = cfg.rounds;
+    caps.beam            = cfg.beam;
+    switch (cfg.arm) {
+    case SynthArm::ArmA_GridOnly:
+        caps.eraseInputOnCrop = true;
+        caps.direction        = SearchDirection::None;
+        break;
+    case SynthArm::ArmB_ImmutableInput:
+        caps.allowOriginalInputScope = true;
+        caps.direction               = SearchDirection::None;
+        break;
+    case SynthArm::ArmC_ForwardBindings:
+        caps.allowForwardBindings  = true;
+        caps.allowTemplateBindings = true;
+        caps.direction             = SearchDirection::Forward;
+        break;
+    case SynthArm::ArmD_DemandObligations:
+        caps.allowDemandBindings   = true;
+        caps.allowTemplateBindings = true;
+        caps.direction             = SearchDirection::Backward;
+        break;
+    }
+    return caps;
+}
 
 const char* synthArmName(SynthArm arm)
 {
@@ -436,13 +468,6 @@ std::vector<FrameHypothesis> discoverFrames(
             for (auto reduction : { Reduction::Or, Reduction::And, Reduction::Xor, Reduction::Diff }) {
                 auto op = OpNode::overlayPanels(reduction);
                 frames.push_back({ op, mode, std::vector<CropBox>(train.size()), programCost({ op, mode }) });
-                if (reduction == Reduction::Or && mode != ParseMode::Multi8) {
-                    auto x        = OpNode::set(ExprNode::var("x"), "color", ExprNode::get(ExprNode::unique("Grid", nullptr), "bg"));
-                    auto smaller  = PredNode::compare(CmpOp::Eq, ExprNode::get(ExprNode::var("x"), "hasLargerSameColor"), ExprNode::litBool(true));
-                    auto filter   = OpNode::forEach("x", { "Object", smaller }, x);
-                    auto filtered = OpNode::seq({ filter, op });
-                    frames.push_back({ filtered, mode, std::vector<CropBox>(train.size()), programCost({ filtered, mode }) });
-                }
             }
     }
 
@@ -451,7 +476,7 @@ std::vector<FrameHypothesis> discoverFrames(
     return frames;
 }
 
-std::vector<OpPtr> buildForwardBindingPrefixes(const std::vector<CellArena>& inArenas, int limit)
+std::vector<OpPtr> buildForwardBindingPrefixes(const std::vector<CellArena>& inArenas, const SynthCapabilities& caps)
 {
     std::vector<OpPtr> binds;
     binds.push_back(nullptr);
@@ -471,6 +496,26 @@ std::vector<OpPtr> buildForwardBindingPrefixes(const std::vector<CellArena>& inA
             OpNode::mapSet(ExprNode::get(ExprNode::env(), "map0"), ExprNode::get(ExprNode::var("d"), "to"), ExprNode::get(ExprNode::var("d"), "from"))));
     }
 
+    if (caps.allowTemplateBindings) {
+        bool hasMulti = true;
+        for (const auto& a : inArenas) {
+            bool found = false;
+            for (CellId id : a.inScene(a.activeScene(), "Object")) {
+                if (a.get(id, "colors").asInt() >= 2) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                hasMulti = false;
+                break;
+            }
+        }
+        if (hasMulti) {
+            binds.push_back(OpNode::set(ExprNode::env(), "reg0", ExprNode::get(ExprNode::unique("Grid", nullptr, QueryScope::ActiveScene), "objects")));
+        }
+    }
+
     binds.push_back(OpNode::set(ExprNode::env(), "reg0", ExprNode::get(ExprNode::unique("Grid", nullptr, QueryScope::ActiveScene), "leastFgColor")));
     binds.push_back(OpNode::set(ExprNode::env(), "reg0", ExprNode::get(ExprNode::unique("Grid", nullptr, QueryScope::ActiveScene), "mostFgColor")));
     binds.push_back(OpNode::set(
@@ -486,7 +531,7 @@ std::vector<OpPtr> buildForwardBindingPrefixes(const std::vector<CellArena>& inA
         "reg0",
         ExprNode::get(ExprNode::unique("Object", PredNode::compare(CmpOp::Eq, ExprNode::get(ExprNode::var("_"), "isRarestColor"), ExprNode::litBool(true))), "color")));
 
-    if (static_cast<int>(binds.size()) > limit) binds.resize(static_cast<size_t>(limit));
+    if (static_cast<int>(binds.size()) > caps.maxForwardBinds) binds.resize(static_cast<size_t>(caps.maxForwardBinds));
     return binds;
 }
 
@@ -699,7 +744,7 @@ struct MapSource
 std::vector<MapSource> mapSources(const Scenes& inputs, const std::vector<CropBox>& boxes)
 {
     std::vector<MapSource> result;
-    if (!inputs.front().inScene(inputs.front().activeScene(), "Pair").empty()) {
+    if (std::all_of(inputs.begin(), inputs.end(), [](const CellArena& a) { return !a.inScene(a.activeScene(), "Pair").empty(); })) {
         result.push_back({ "Pair", "from", "to", "color", nullptr });
         result.push_back({ "Pair", "to", "from", "color", nullptr });
     }
@@ -767,7 +812,7 @@ OpPtr paint(const std::string& type, PredPtr sel, ExprPtr value)
 
 using Emit = std::function<void(OpPtr, OpPtr)>;
 
-void proposePaint(const Island& node, const Scenes& inputs, const GridPairs& train, const SynthConfig& cfg, const Emit& emit, SynthTelemetry& tel)
+void proposePaint(const Island& node, const Scenes& inputs, const GridPairs& train, const SynthCapabilities& caps, const Emit& emit, SynthTelemetry& tel)
 {
     auto& scenes = node.scenes;
     for (std::string type : { "Object", "Hole" }) {
@@ -880,8 +925,8 @@ void proposePaint(const Island& node, const Scenes& inputs, const GridPairs& tra
                 send(*expr);
             if (node.prefix)
                 send(E::get(E::env(), "reg0"));
-            if (node.frame && !node.prefix && (cfg.arm == SynthArm::ArmB_ImmutableInput || cfg.arm == SynthArm::ArmD_DemandObligations)) {
-                bool direct = cfg.arm == SynthArm::ArmB_ImmutableInput;
+            if (node.frame && !node.prefix && (caps.allowOriginalInputScope || caps.allowDemandBindings)) {
+                bool direct = caps.allowOriginalInputScope;
                 ++tel.producerAttempts;
                 if (auto expr = abduceInputScalarExpr(inputs, node.boxes, scalar, direct ? QueryScope::OriginalInput : QueryScope::ActiveScene)) {
                     if (direct)
@@ -917,7 +962,7 @@ void proposePaint(const Island& node, const Scenes& inputs, const GridPairs& tra
             auto apply = paint(type, P::mapHas(map, k), E::mapGet(map, k));
             if (node.prefix) {
                 if (scenes.front().has(scenes.front().env(), "map0")) {
-                    if (cfg.matchedMaps && node.prefix->kind == OpKind::For) {
+                    if (caps.matchedMaps && node.prefix->kind == OpKind::For) {
                         auto& source = node.prefix->body->e2->name;
                         if ((source == "from" || source == "to" ? "color" : source) != key)
                             continue;
@@ -932,30 +977,30 @@ void proposePaint(const Island& node, const Scenes& inputs, const GridPairs& tra
             }
             if (!node.frame)
                 continue;
-            if (cfg.matchedMaps) {
+            if (caps.matchedMaps) {
                 for (auto& src : mapSources(inputs, node.boxes)) {
                     if (src.consumer != key)
                         continue;
-                    if (cfg.arm == SynthArm::ArmB_ImmutableInput) {
+                    if (caps.allowOriginalInputScope) {
                         auto match = P::compare(CmpOp::Eq, E::get(E::var("_"), src.key), k);
                         if (src.filter)
                             match = P::and_(src.filter, match);
                         auto direct = E::uniqueValue({ src.type, match, QueryScope::OriginalInput }, src.value);
                         for (auto sel : sels)
                             emit(nullptr, paint(type, sel, direct));
-                    } else if (cfg.arm == SynthArm::ArmD_DemandObligations) {
+                    } else if (caps.allowDemandBindings) {
                         ++tel.producerAttempts;
                         emit(src.bind(), apply);
                     }
                 }
                 continue;
             }
-            if (cfg.arm == SynthArm::ArmB_ImmutableInput && key == "color") {
+            if (caps.allowOriginalInputScope && key == "color") {
                 auto pair = E::unique("Pair", P::compare(CmpOp::Eq, E::get(E::var("_"), "from"), k), QueryScope::OriginalInput);
                 for (auto sel : sels)
                     emit(nullptr, paint(type, sel, E::get(pair, "to")));
             }
-            if (cfg.arm == SynthArm::ArmD_DemandObligations) {
+            if (caps.allowDemandBindings) {
                 if (auto b = abducePreCropMapBuilder(inputs, node.boxes, required, key, tel))
                     emit(*b, apply);
             }
@@ -1004,7 +1049,7 @@ void proposeBridges(const Island& node, const GridPairs& train, const Emit& emit
     }
 }
 
-void proposeMotion(const Island& node, const Scenes& targets, const Scenes& inputs, const SynthConfig& cfg, const Emit& emit)
+void proposeMotion(const Island& node, const Scenes& targets, const Scenes& inputs, const SynthCapabilities& caps, const Emit& emit)
 {
     using Vector = std::pair<int, int>;
     std::map<Vector, std::vector<CellSample>> groups;
@@ -1061,7 +1106,7 @@ void proposeMotion(const Island& node, const Scenes& targets, const Scenes& inpu
             dy   = E::get(o, "dy");
             step = O::stepObject(o, dx, dy, edge);
         }
-        auto act = repeat ? O::repeat(step, P::canStep(o, dx, dy, edge), 30) : step;
+        auto act = repeat ? O::repeat(step, P::canStep(o, dx, dy, edge), 0) : step;
         if (init)
             act = combineSteps({ init, act });
         for (auto sel : synthesizeBongardSelectors("Object", "o", pos, neg, 2))
@@ -1080,7 +1125,7 @@ void proposeMotion(const Island& node, const Scenes& targets, const Scenes& inpu
             }
         }
     }
-    if (unique && node.frame && !node.prefix && cfg.arm == SynthArm::ArmD_DemandObligations) {
+    if (unique && node.frame && !node.prefix && caps.allowDemandBindings) {
         auto resolve = [&](const std::vector<int64_t>& vs) -> ExprPtr {
             if (std::all_of(vs.begin(), vs.end(), [&](auto v) { return v == vs.front(); }))
                 return E::litInt(vs.front());
@@ -1091,9 +1136,9 @@ void proposeMotion(const Island& node, const Scenes& targets, const Scenes& inpu
             send(moving, E::get(E::env(), "reg0"), E::get(E::env(), "reg1"), true, EdgePolicy::Stop, false,
                  combineSteps({ O::set(E::env(), "reg0", x), O::set(E::env(), "reg1", y) }));
     }
-    if (node.delta.front().unmatchedTargets.empty() || all.empty() || all.size() > 24 * targets.size())
+    if (std::all_of(node.delta.begin(), node.delta.end(), [](const auto& d) { return d.unmatchedTargets.empty(); }) || all.empty() || all.size() > 24 * targets.size())
         return;
-    bool trail = node.delta.front().backgroundOnly;
+    bool trail = std::all_of(node.delta.begin(), node.delta.end(), [](const auto& d) { return d.backgroundOnly; });
     for (auto [dx, dy] : { Vector { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } }) {
         if (!trail && !groups.empty() && !groups.contains({ dx, dy }))
             continue;
@@ -1102,15 +1147,16 @@ void proposeMotion(const Island& node, const Scenes& targets, const Scenes& inpu
     }
 }
 
-void proposeStamp(const Island& node, const Scenes& inputs, const Emit& emit)
+void proposeStamp(const Island& node, const Scenes& inputs, const SynthCapabilities& caps, const Emit& emit)
 {
+    bool hasBoundObjectSet = node.prefix && node.scenes.front().get(node.scenes.front().env(), "reg0").kind == ValKind::Set;
+    if (node.prefix && !hasBoundObjectSet)
+        return;
+    if (!node.prefix && !caps.allowDemandBindings)
+        return;
+
     std::vector<CellSample> pos, neg;
-    auto source    = E::get(E::unique("Grid", nullptr), "objects");
-    auto smaller   = P::compare(CmpOp::Eq, E::get(E::var("t"), "isLargest"), E::litBool(false));
-    auto multi     = P::compare(CmpOp::Gt, E::get(E::var("t"), "colors"), E::litInt(1));
-    auto templates = QueryNode { "Object", P::and_(smaller, multi), QueryScope::EnvSlot, "reg0" };
-    auto stamp     = O::stampAtAnchor(E::var("t"), E::litInt(-1));
-    emit(O::set(E::env(), "reg0", source), O::forEach("t", templates, stamp, { OrderKind::SequentialDesc, "area" }));
+    bool allSingle = true;
     std::set<int> common;
     for (size_t i = 0; i < inputs.size(); ++i) {
         auto& a  = inputs[i];
@@ -1121,15 +1167,20 @@ void proposeStamp(const Island& node, const Scenes& inputs, const Emit& emit)
         std::vector<CellId> candidates;
         auto objects = a.inScene(a.activeScene(), "Object");
         for (auto id : objects) {
-            if (a.get(id, "colors").asInt() < 2)
-                continue;
-            if (a.get(id, "right").asInt() < box.l || a.get(id, "left").asInt() > box.r || a.get(id, "bottom").asInt() < box.t || a.get(id, "top").asInt() > box.b)
+            bool outside = a.get(id, "right").asInt() < box.l || a.get(id, "left").asInt() > box.r || a.get(id, "bottom").asInt() < box.t || a.get(id, "top").asInt() > box.b;
+            if (outside && a.get(id, "colors").asInt() >= 2) {
                 candidates.push_back(id);
+                pos.push_back({ &a, id });
+            } else {
+                neg.push_back({ &a, id });
+            }
         }
-        if (candidates.size() != 1)
+        if (candidates.empty())
             return;
-        for (auto id : objects)
-            (id == candidates[0] ? pos : neg).push_back({ &a, id });
+        if (candidates.size() != 1) {
+            allSingle = false;
+            continue;
+        }
         std::set<int> colors, present;
         for (auto px : b.get(b.activeScene(), "pixels").items)
             present.insert(static_cast<int>(b.get(px, "color").asInt()));
@@ -1140,11 +1191,31 @@ void proposeStamp(const Island& node, const Scenes& inputs, const Emit& emit)
         }
         common = colors;
     }
-    for (auto sel : synthesizeBongardSelectors("Object", "_", pos, neg, 3)) {
-        auto bind = O::set(E::env(), "reg0", E::unique("Object", sel));
+
+    OpPtr setBind = hasBoundObjectSet ? nullptr : O::set(E::env(), "reg0", E::get(E::unique("Grid", nullptr), "objects"));
+    auto selsT    = synthesizeBongardSelectors("Object", "t", pos, neg, 3);
+    for (auto sel : selsT) {
+        auto templates = QueryNode { "Object", sel, QueryScope::EnvSlot, "reg0" };
+        auto stamp     = O::stampAtAnchor(E::var("t"), E::litInt(-1));
+        emit(setBind, O::forEach("t", templates, stamp, { OrderKind::SequentialDesc, "area" }));
+        emit(setBind, O::forEach("t", templates, stamp, { OrderKind::Sequential, "" }));
+    }
+
+    if (allSingle) {
         common.insert(-1);
-        for (int c : common)
-            emit(bind, O::stampAtAnchor(E::get(E::env(), "reg0"), E::litInt(c)));
+        if (hasBoundObjectSet) {
+            for (auto sel : selsT) {
+                auto templates = QueryNode { "Object", sel, QueryScope::EnvSlot, "reg0" };
+                for (int c : common)
+                    emit(nullptr, O::forEach("t", templates, O::stampAtAnchor(E::var("t"), E::litInt(c)), { OrderKind::Sequential, "" }));
+            }
+        } else if (caps.allowDemandBindings) {
+            for (auto sel : synthesizeBongardSelectors("Object", "_", pos, neg, 3)) {
+                auto bind = O::set(E::env(), "reg0", E::unique("Object", sel));
+                for (int c : common)
+                    emit(bind, O::stampAtAnchor(E::get(E::env(), "reg0"), E::litInt(c)));
+            }
+        }
     }
 }
 
@@ -1153,15 +1224,61 @@ std::string identity(const OpProgram& p)
     return programToJson(p).dump();
 }
 
+int64_t elapsedUs(std::chrono::steady_clock::time_point t0)
+{
+    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+}
+
 bool run(CellArena& a, const OpProgram& p, SynthTelemetry& tel, ExecutionTrace* result = nullptr)
 {
+    uint64_t detBefore = a.pageDetaches();
     ExecutionTrace t;
     bool ok = executeProgram(a, p, 20000, &t);
     tel.vmTicks += t.ticks;
+    tel.pageDetaches += (a.pageDetaches() - detBefore);
     tel.peakArenaCells = std::max(tel.peakArenaCells, a.cellCount());
     if (result)
         *result = std::move(t);
     return ok;
+}
+
+struct ParsedCache
+{
+    int bg = -1;
+    std::map<ParseMode, std::pair<Scenes, Scenes>> byMode;
+};
+
+bool validGridPairs(const GridPairs& train)
+{
+    if (train.empty()) return false;
+    for (auto& pair : train)
+        for (auto grid : { &pair.first, &pair.second }) {
+            if (grid->empty() || grid->front().empty() || gridH(*grid) > 30 || gridW(*grid) > 30)
+                return false;
+            for (auto& row : *grid)
+                if (row.size() != grid->front().size())
+                    return false;
+        }
+    return true;
+}
+
+ParsedCache buildParsedCache(const GridPairs& train, SynthTelemetry& tel)
+{
+    ParsedCache cache;
+    cache.bg = consensus(train);
+    auto t0  = std::chrono::steady_clock::now();
+    for (auto mode : { ParseMode::Parts4, ParseMode::Figs8, ParseMode::Multi8, ParseMode::ByColor }) {
+        auto& [inputs, targets] = cache.byMode[mode];
+        inputs.reserve(train.size());
+        targets.reserve(train.size());
+        for (const auto& [x, y] : train) {
+            inputs.emplace_back().loadGrid(x, mode, true, cache.bg);
+            targets.emplace_back().loadGrid(y, mode, true, cache.bg);
+            tel.peakArenaCells = std::max(tel.peakArenaCells, inputs.back().cellCount());
+        }
+    }
+    tel.parseUs += elapsedUs(t0);
+    return cache;
 }
 
 bool supported(const OpPtr& op, const std::map<const OpNode*, int>& counts, int need)
@@ -1179,20 +1296,13 @@ bool supported(const OpPtr& op, const std::map<const OpNode*, int>& counts, int 
     return supported(op->body, counts, need) && supported(op->alt, counts, need);
 }
 
-std::vector<SynthCandidate> synthesizeCore(const GridPairs& train, const SynthConfig& cfg, SynthTelemetry& tel)
+std::vector<SynthCandidate> synthesizeCore(const GridPairs& train, const SynthCapabilities& caps, SynthTelemetry& tel, const ParsedCache* cache = nullptr, const std::vector<size_t>* indices = nullptr)
 {
     std::vector<SynthCandidate> found;
-    if (train.empty() || cfg.rounds <= 0)
+    if (caps.rounds <= 0 || !validGridPairs(train))
         return found;
-    for (auto& pair : train)
-        for (auto grid : { &pair.first, &pair.second }) {
-            if (grid->empty() || grid->front().empty() || gridH(*grid) > 30 || gridW(*grid) > 30)
-                return found;
-            for (auto& row : *grid)
-                if (row.size() != grid->front().size())
-                    return found;
-        }
-    int bg = consensus(train);
+    int bg = (cache && cache->bg == consensus(train)) ? cache->bg : consensus(train);
+    bool useCache = cache && indices && indices->size() == train.size() && cache->bg == bg;
     std::set<std::string> seen;
     struct Parse
     {
@@ -1227,13 +1337,18 @@ std::vector<SynthCandidate> synthesizeCore(const GridPairs& train, const SynthCo
         if (!err) {
             if (!node.frame && !node.tail)
                 return;
+            auto tr = std::chrono::steady_clock::now();
             CellArena storage;
             auto ast = reconstructProgramFromArena(storage, materializeProgramInArena(storage, p));
-            if (identity(ast) != identity(p))
+            if (identity(ast) != identity(p)) {
+                tel.replayUs += elapsedUs(tr);
                 return;
+            }
             auto replay = programFromJson(programToJson(ast));
-            if (identity(replay) != identity(p))
+            if (identity(replay) != identity(p)) {
+                tel.replayUs += elapsedUs(tr);
                 return;
+            }
             std::set<std::string> reads;
             std::map<const OpNode*, int> counts;
             bool necessary = false;
@@ -1241,8 +1356,10 @@ std::vector<SynthCandidate> synthesizeCore(const GridPairs& train, const SynthCo
                 ++tel.replayed;
                 auto a = parse.inputs[i];
                 ExecutionTrace trace;
-                if (!run(a, replay, tel, &trace) || a.extractGrid() != train[i].second)
+                if (!run(a, replay, tel, &trace) || a.extractGrid() != train[i].second) {
+                    tel.replayUs += elapsedUs(tr);
                     return;
+                }
                 for (auto op : std::set<const OpNode*>(trace.activeLoops.begin(), trace.activeLoops.end()))
                     ++counts[op];
                 reads.insert(trace.reads.begin(), trace.reads.end());
@@ -1251,6 +1368,7 @@ std::vector<SynthCandidate> synthesizeCore(const GridPairs& train, const SynthCo
                     necessary = !run(b, { combineSteps({ node.frame, node.tail }), mode, bg }, tel) || b.extractGrid() != train[i].second;
                 }
             }
+            tel.replayUs += elapsedUs(tr);
             if (node.prefix && (!necessary || reads.empty()))
                 return;
             if (!supported(replay.root, counts, static_cast<int>(std::min<size_t>(2, train.size()))))
@@ -1258,8 +1376,9 @@ std::vector<SynthCandidate> synthesizeCore(const GridPairs& train, const SynthCo
             found.push_back({ p, formatProgram(p), programCost(p), necessary ? static_cast<int>(reads.size()) : 0 });
             return;
         }
-        if (node.round >= cfg.rounds)
+        if (node.round >= caps.rounds)
             return;
+        auto th = std::chrono::steady_clock::now();
         std::vector<uint64_t> key { static_cast<uint64_t>(mode) };
         for (auto& a : node.scenes)
             key.push_back(a.stateHash());
@@ -1275,37 +1394,50 @@ std::vector<SynthCandidate> synthesizeCore(const GridPairs& train, const SynthCo
             if (equal) {
                 if (node.score < prev.score)
                     prev = std::move(node);
+                tel.hashUs += elapsedUs(th);
                 return;
             }
         }
         bucket.push_back(next.size());
         next.push_back({ mode, std::move(node) });
+        tel.hashUs += elapsedUs(th);
     };
 
     for (auto mode : { ParseMode::Parts4, ParseMode::Figs8, ParseMode::Multi8, ParseMode::ByColor }) {
-        if (tel.statesExpanded >= cfg.maxStates) {
+        if (tel.statesExpanded >= caps.maxStates) {
             tel.exhausted = true;
             break;
         }
         auto& [inputs, targets] = parses[mode];
-        for (const auto& [x, y] : train) {
-            inputs.emplace_back().loadGrid(x, mode, true, bg);
-            targets.emplace_back().loadGrid(y, mode, true, bg);
-            tel.peakArenaCells = std::max(tel.peakArenaCells, inputs.back().cellCount());
+        if (useCache) {
+            const auto& [cIn, cOut] = cache->byMode.at(mode);
+            inputs.reserve(indices->size());
+            targets.reserve(indices->size());
+            for (size_t idx : *indices) {
+                inputs.push_back(cIn[idx]);
+                targets.push_back(cOut[idx]);
+            }
+        } else {
+            auto tp = std::chrono::steady_clock::now();
+            for (const auto& [x, y] : train) {
+                inputs.emplace_back().loadGrid(x, mode, true, bg);
+                targets.emplace_back().loadGrid(y, mode, true, bg);
+                tel.peakArenaCells = std::max(tel.peakArenaCells, inputs.back().cellCount());
+            }
+            tel.parseUs += elapsedUs(tp);
         }
         ++tel.statesExpanded;
+        auto ts     = std::chrono::steady_clock::now();
         auto frames = discoverFrames(train, mode, inputs, 8);
+        tel.selectUs += elapsedUs(ts);
         std::set<std::string> uniqueFrames;
         for (auto& fh : frames) {
             if (!uniqueFrames.insert(identity({ fh.cropOp, mode, bg })).second)
                 continue;
-            if (!fh.cropOp)
-                for (auto& a : inputs)
-                    a.preserveInput();
             std::vector<OpPtr> prefixes { nullptr };
-            if (fh.cropOp && cfg.arm == SynthArm::ArmC_ForwardBindings)
-                prefixes = buildForwardBindingPrefixes(inputs, cfg.maxForwardBinds);
-            if (cfg.matchedMaps && fh.cropOp && cfg.arm == SynthArm::ArmC_ForwardBindings) {
+            if (fh.cropOp && caps.allowForwardBindings)
+                prefixes = buildForwardBindingPrefixes(inputs, caps);
+            if (caps.matchedMaps && fh.cropOp && caps.allowForwardBindings) {
                 std::erase_if(prefixes, [](auto p) { return p && p->kind == OpKind::For; });
                 for (auto& src : mapSources(inputs, fh.cropBoxes))
                     prefixes.push_back(src.bind());
@@ -1317,9 +1449,13 @@ std::vector<SynthCandidate> synthesizeCore(const GridPairs& train, const SynthCo
                         ++tel.producerAttempts;
                 }
                 Island node { inputs, pre, fh.cropOp, nullptr, fh.cropBoxes };
+                if (!fh.cropOp)
+                    for (auto& a : node.scenes)
+                        a.preserveInput();
                 node.round = fh.cropOp ? (fh.cropOp->kind == OpKind::Seq ? static_cast<int>(fh.cropOp->steps.size()) : 1) : 0;
-                if (node.round > cfg.rounds)
+                if (node.round > caps.rounds)
                     continue;
+                auto tb = std::chrono::steady_clock::now();
                 bool ok = true;
                 for (auto& a : node.scenes) {
                     if ((pre && !run(a, { pre, mode, bg }, tel)) || (fh.cropOp && !run(a, { fh.cropOp, mode, bg }, tel))) {
@@ -1327,6 +1463,7 @@ std::vector<SynthCandidate> synthesizeCore(const GridPairs& train, const SynthCo
                         break;
                     }
                 }
+                tel.branchUs += elapsedUs(tb);
                 if (ok)
                     accept(mode, std::move(node), nullptr);
             }
@@ -1335,7 +1472,7 @@ std::vector<SynthCandidate> synthesizeCore(const GridPairs& train, const SynthCo
     auto prune = [&]() {
         std::stable_sort(next.begin(), next.end(), [](auto& x, auto& y) { return x.island.score < y.island.score; });
         std::set<size_t> chosen;
-        for (int j = 0; j < cfg.beam && j < static_cast<int>(next.size()); ++j)
+        for (int j = 0; j < caps.beam && j < static_cast<int>(next.size()); ++j)
             chosen.insert(j);
         for (size_t i = 0; i < train.size() && !next.empty(); ++i) {
             size_t best = 0;
@@ -1359,7 +1496,7 @@ std::vector<SynthCandidate> synthesizeCore(const GridPairs& train, const SynthCo
     prune();
     while (!frontier.empty()) {
         for (auto& [mode, node] : frontier) {
-            if (tel.statesExpanded >= cfg.maxStates) {
+            if (tel.statesExpanded >= caps.maxStates) {
                 tel.exhausted = true;
                 break;
             }
@@ -1375,31 +1512,58 @@ std::vector<SynthCandidate> synthesizeCore(const GridPairs& train, const SynthCo
                 if (!seen.insert(identity(program)).second)
                     return;
                 ++tel.candidatesGenerated;
+                auto tb = std::chrono::steady_clock::now();
                 Island child { bind ? inputs : node.scenes, prefix, node.frame, tail, node.boxes };
                 child.round = node.round + 1;
                 for (auto& a : child.scenes)
-                    if (!run(a, bind ? program : OpProgram { step, mode, bg }, tel))
+                    if (!run(a, bind ? program : OpProgram { step, mode, bg }, tel)) {
+                        tel.branchUs += elapsedUs(tb);
                         return;
+                    }
+                tel.branchUs += elapsedUs(tb);
                 accept(mode, std::move(child), &node);
             };
-            proposePaint(node, inputs, train, cfg, emit, tel);
+            int64_t subBefore = tel.branchUs + tel.hashUs + tel.replayUs;
+            auto ts           = std::chrono::steady_clock::now();
+            proposePaint(node, inputs, train, caps, emit, tel);
+            if (caps.allowTemplateBindings && node.frame && (mode == ParseMode::Multi8 || mode == ParseMode::Figs8))
+                proposeStamp(node, inputs, caps, emit);
             if (!node.prefix || node.tail) {
-                proposeMotion(node, targets, inputs, cfg, emit);
-                if (mode == ParseMode::Multi8 && node.frame && cfg.arm == SynthArm::ArmD_DemandObligations)
-                    proposeStamp(node, inputs, emit);
-                if (mode == ParseMode::Parts4 && node.delta.front().backgroundOnly) {
+                proposeMotion(node, targets, inputs, caps, emit);
+                bool allBgOnly = std::all_of(node.delta.begin(), node.delta.end(), [](const auto& d) { return d.backgroundOnly; });
+                if (mode == ParseMode::Parts4 && allBgOnly) {
                     proposeBridges(node, train, emit);
                     std::set<int> walls;
-                    auto grid = node.scenes.front().extractGrid();
-                    for (auto& row : *grid)
-                        for (int c : row)
-                            if (c != bg)
-                                walls.insert(c);
+                    bool firstActive = true;
+                    for (size_t i = 0; i < node.scenes.size(); ++i) {
+                        if (node.delta[i].pxErr == 0)
+                            continue;
+                        std::set<int> demoWalls;
+                        auto grid = node.scenes[i].extractGrid();
+                        if (!grid)
+                            continue;
+                        for (auto& row : *grid)
+                            for (int c : row)
+                                if (c != bg)
+                                    demoWalls.insert(c);
+                        if (firstActive) {
+                            walls       = std::move(demoWalls);
+                            firstActive = false;
+                        } else {
+                            std::set<int> inter;
+                            for (int c : walls)
+                                if (demoWalls.contains(c))
+                                    inter.insert(c);
+                            walls = std::move(inter);
+                        }
+                    }
                     for (int wall : walls)
                         for (bool enclosed : { true, false })
                             emit(nullptr, O::fillRegionFromSeed(colorIs(wall), enclosed));
                 }
             }
+            int64_t subAfter = tel.branchUs + tel.hashUs + tel.replayUs;
+            tel.selectUs += std::max<int64_t>(0, elapsedUs(ts) - (subAfter - subBefore));
         }
         prune();
     }
@@ -1418,7 +1582,10 @@ std::optional<GridData> predictWithArm(const OpProgram& prog, const GridData& in
     CellArena arena;
     arena.loadGrid(input, clean.parseMode, true, clean.forcedBg);
 
-    if (arm == SynthArm::ArmA_GridOnly && clean.root) {
+    SynthConfig tmpCfg;
+    tmpCfg.arm = arm;
+    auto caps  = capabilitiesFor(tmpCfg);
+    if (caps.eraseInputOnCrop && clean.root) {
         if (clean.root->kind == OpKind::CropToCell) {
             if (!executeProgram(arena, clean)) return std::nullopt;
             arena.erase(arena.env(), "input");
@@ -1426,7 +1593,7 @@ std::optional<GridData> predictWithArm(const OpProgram& prog, const GridData& in
         }
         if (clean.root->kind == OpKind::Seq) {
             for (const auto& step : clean.root->steps) {
-                OpProgram sp { step, clean.parseMode };
+                OpProgram sp { step, clean.parseMode, clean.forcedBg };
                 if (!executeProgram(arena, sp)) return std::nullopt;
                 if (step && step->kind == OpKind::CropToCell) {
                     arena.erase(arena.env(), "input");
@@ -1446,26 +1613,47 @@ std::vector<SynthCandidate> synthesizePrograms(const GridPairs& train, const Syn
     auto& tel = telemetry ? *telemetry : local;
     tel       = { };
     tel.arm   = cfg.arm;
-    auto raw  = synthesizeCore(train, cfg, tel);
+    if (!validGridPairs(train))
+        return { };
+    ParsedCache cache = buildParsedCache(train, tel);
+    auto caps         = capabilitiesFor(cfg);
+    std::vector<size_t> allIdx(train.size());
+    std::iota(allIdx.begin(), allIdx.end(), 0);
+    auto raw = synthesizeCore(train, caps, tel, &cache, &allIdx);
     if (cfg.verifyLopo && train.size() >= 2 && !raw.empty()) {
         std::map<std::string, int> recovered;
         for (size_t k = 0; k < train.size(); ++k) {
             auto rest = train;
             rest.erase(rest.begin() + k);
+            std::vector<size_t> foldIdx;
+            foldIdx.reserve(train.size() - 1);
+            for (size_t j = 0; j < train.size(); ++j)
+                if (j != k) foldIdx.push_back(j);
             SynthTelemetry fold;
-            auto programs = synthesizeCore(rest, cfg, fold);
+            auto programs = synthesizeCore(rest, caps, fold, &cache, &foldIdx);
             tel.foldStates += fold.statesExpanded;
             tel.foldCandidates += fold.candidatesGenerated;
             tel.vmTicks += fold.vmTicks;
             tel.producerAttempts += fold.producerAttempts;
             tel.replayed += fold.replayed;
+            tel.pageDetaches += fold.pageDetaches;
+            tel.parseUs += fold.parseUs;
+            tel.selectUs += fold.selectUs;
+            tel.branchUs += fold.branchUs;
+            tel.hashUs += fold.hashUs;
+            tel.replayUs += fold.replayUs;
             tel.peakArenaCells = std::max(tel.peakArenaCells, fold.peakArenaCells);
             std::vector<GridData> distinct;
             std::set<std::string> hits;
             int rank = 0;
+            auto tr  = std::chrono::steady_clock::now();
             for (auto& fc : programs) {
                 CellArena a;
-                a.loadGrid(train[k].first, fc.program.parseMode, true, fc.program.forcedBg);
+                if (fc.program.forcedBg == cache.bg && cache.byMode.contains(fc.program.parseMode)) {
+                    a = cache.byMode.at(fc.program.parseMode).first[k];
+                } else {
+                    a.loadGrid(train[k].first, fc.program.parseMode, true, fc.program.forcedBg);
+                }
                 if (!run(a, fc.program, tel))
                     continue;
                 auto pred = a.extractGrid();
@@ -1480,6 +1668,7 @@ std::vector<SynthCandidate> synthesizePrograms(const GridPairs& train, const Syn
                 if (rank <= 2)
                     hits.insert(identity(fc.program));
             }
+            tel.replayUs += elapsedUs(tr);
             tel.lopoTop1 += rank == 1;
             tel.lopoPass2 += rank > 0 && rank <= 2;
             tel.lopoCoverage += rank > 0;
