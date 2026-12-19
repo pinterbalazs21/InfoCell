@@ -1,0 +1,97 @@
+import argparse
+import concurrent.futures
+import hashlib
+import json
+import os
+import subprocess
+import time
+from collections import Counter
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+CLI = os.environ.get("INFOCELL_CLI", str(ROOT / "build" / "Release" / "bin" / "infocell-cli.exe"))
+ARC1 = ROOT.parent / "ARC-AGI" / "data" / "training"
+ARC2 = ROOT.parent / "ARC-AGI-2" / "data"
+DEV_BASE = ROOT / "build" / "arc2-relations-dev.jsonl"
+
+
+def ids_in(folder):
+    return sorted(f[:-5] for f in os.listdir(folder) if f.endswith(".json"))
+
+
+def split(mode):
+    if mode == "dev":
+        return [json.loads(line)["task"] for line in DEV_BASE.read_text().splitlines() if line.strip()], ARC2 / "training"
+    if mode == "sealed":
+        old = set(ids_in(ARC1))
+        new = [t for t in ids_in(ARC2 / "training") if t not in old]
+        new.sort(key=lambda t: hashlib.sha256(f"arc2-holdout:{t}".encode()).hexdigest())
+        assert len(new) == 609
+        return new[:200], ARC2 / "training"
+    if mode == "arc1":
+        return ids_in(ARC1), ARC1
+    raise ValueError(mode)
+
+
+def run_batch(folder, part, arm, budget):
+    out = subprocess.run(
+        [CLI, "cellgraph", "--solve", "-d", str(folder), "--arm", arm, "--budget", str(budget), "-i", *part],
+        capture_output=True,
+        text=True,
+    )
+    rows = [json.loads(line) for line in out.stdout.splitlines() if line.startswith("{")]
+    rows = [r for r in rows if "task" in r]
+    if len(rows) != len(part):
+        raise RuntimeError(f"incomplete batch: got {len(rows)} != {len(part)}: {out.stderr}")
+    return rows
+
+
+def run_arm(mode, arm, budget, workers, chunk):
+    ids, folder = split(mode)
+    parts = [ids[i : i + chunk] for i in range(0, len(ids), chunk)]
+    t0 = time.time()
+    rows = []
+    with concurrent.futures.ThreadPoolExecutor(workers) as ex:
+        for r in ex.map(lambda p: run_batch(folder, p, arm, budget), parts):
+            rows.extend(r)
+    c = Counter(r["test"] for r in rows)
+    top1 = sum(r.get("top1") == "correct" for r in rows)
+    solved_costs = [r["mdl_cost"] for r in rows if r["test"] == "correct" and "mdl_cost" in r]
+    summary = {
+        "mode": mode,
+        "arm": arm,
+        "budget": budget,
+        "n": len(rows),
+        "pass2": c["correct"],
+        "top1": top1,
+        "wrong": c["wrong"],
+        "none": c["none"],
+        "candidates": sum(r.get("candidates_generated", 0) for r in rows),
+        "states": sum(r.get("states_expanded", 0) for r in rows),
+        "bindings_consumed": sum(r.get("bindings_consumed", 0) for r in rows),
+        "solved_bindings": sum(r.get("bindings_consumed", 0) for r in rows if r["test"] == "correct"),
+        "peak_cells": max((r.get("peak_arena_cells", 0) for r in rows), default=0),
+        "mean_mdl_cost": round(sum(solved_costs) / len(solved_costs), 2) if solved_costs else 0.0,
+        "sec": round(time.time() - t0, 2),
+        "cpu_ms": sum(r.get("ms", 0) for r in rows),
+    }
+    print(json.dumps(summary))
+    if mode in ("dev", "arc1"):
+        (ROOT / "build" / f"cellgraph-{mode}-arm{arm}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    return summary
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("mode", choices=["dev", "sealed", "arc1"])
+    ap.add_argument("--arms", nargs="+", default=["A", "B", "C", "D"])
+    ap.add_argument("--budget", type=int, default=64)
+    ap.add_argument("--workers", type=int, default=14)
+    ap.add_argument("--chunk", type=int, default=8)
+    a = ap.parse_args()
+    for arm in a.arms:
+        run_arm(a.mode, arm, a.budget, a.workers, a.chunk)
+
+
+if __name__ == "__main__":
+    main()

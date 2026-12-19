@@ -1,7 +1,11 @@
 #include "CellGraphCommands.h"
 
+#include <algorithm>
+#include <chrono>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -9,6 +13,7 @@
 #include <nlohmann/json.hpp>
 
 #include "cells/CellArena.h"
+#include "cells/CellGraphSolver.h"
 
 namespace infocell::cli {
 
@@ -18,22 +23,149 @@ void addCellGraphCommands(CLI::App& app)
     static std::string inspectString;
     static std::string replayProgramPath;
     static std::string replayTaskPath;
+    static bool solveMode = false;
+    static std::string dataFolder;
+    static std::vector<std::string> taskIds;
+    static std::string armStr = "D";
+    static int stateBudget    = 64;
 
-    auto* cmd = app.add_subcommand("cellgraph", "Inspect CellArena perceptual scene graphs or replay serialized SET/GET/NEW OpCell programs");
+    auto* cmd = app.add_subcommand("cellgraph", "Inspect CellArena perceptual scene graphs, replay OpCell ASTs, or run 4-arm SET/GET/NEW synthesis");
     cmd->add_option("--inspect", inspectTaskPath, "ARC task JSON file to inspect in CellArena")->check(CLI::ExistingFile);
     cmd->add_option("--string", inspectString, "Formal string to load into CellArena");
     cmd->add_option("--replay", replayProgramPath, "Serialized OpProgram JSON file to replay")->check(CLI::ExistingFile);
     cmd->add_option("--task", replayTaskPath, "ARC task JSON file for --replay")->check(CLI::ExistingFile);
+    cmd->add_flag("--solve", solveMode, "Synthesize OpProgram ASTs on ARC tasks");
+    cmd->add_option("-d,--data", dataFolder, "Folder of ARC task JSON files for --solve")->check(CLI::ExistingDirectory);
+    cmd->add_option("-i,--ids", taskIds, "Optional subset of task IDs for --solve");
+    cmd->add_option("--arm", armStr, "Experimental synthesis arm: A (grid), B (input), C (forward), D (demand)");
+    cmd->add_option("--budget", stateBudget, "Search state budget per task (identical across arms)");
 
     cmd->callback([]() {
         using namespace infocell::cells::graph;
+
+        if (solveMode && !dataFolder.empty()) {
+            auto armOpt = parseSynthArm(armStr);
+            if (!armOpt) {
+                throw "Invalid --arm value (expected A, B, C, or D)";
+            }
+            SynthConfig cfg;
+            cfg.arm        = *armOpt;
+            cfg.maxStates  = stateBudget;
+            cfg.verifyLopo = true;
+
+            std::vector<std::filesystem::path> files;
+            for (const auto& entry : std::filesystem::directory_iterator(dataFolder)) {
+                if (entry.path().extension() == ".json") files.push_back(entry.path());
+            }
+            std::sort(files.begin(), files.end());
+
+            std::map<std::string, int64_t> totals;
+            double solvedCostSum = 0.0;
+            int solvedCostCount  = 0;
+
+            for (const auto& f : files) {
+                std::string id = f.stem().string();
+                if (!taskIds.empty() && std::find(taskIds.begin(), taskIds.end(), id) == taskIds.end()) continue;
+
+                auto t0 = std::chrono::steady_clock::now();
+                nlohmann::json rec = { { "task", id }, { "arm", synthArmName(cfg.arm) }, { "test", "none" }, { "top1", "none" } };
+
+                try {
+                    std::ifstream in(f);
+                    nlohmann::json task = nlohmann::json::parse(in);
+                    GridPairs train;
+                    for (const auto& p : task.at("train")) {
+                        train.push_back({ p.at("input").get<GridData>(), p.at("output").get<GridData>() });
+                    }
+
+                    SynthTelemetry tel;
+                    auto cands = synthesizePrograms(train, cfg, &tel);
+
+                    struct DistinctPred
+                    {
+                        std::vector<GridData> outs;
+                        SynthCandidate best;
+                    };
+                    std::vector<DistinctPred> groups;
+
+                    for (const auto& cand : cands) {
+                        std::vector<GridData> preds;
+                        bool ok = true;
+                        for (const auto& tp : task.at("test")) {
+                            auto g = predictWithArm(cand.program, tp.at("input").get<GridData>(), cfg.arm);
+                            if (!g || g->empty() || (*g)[0].empty()) {
+                                ok = false;
+                                break;
+                            }
+                            preds.push_back(std::move(*g));
+                        }
+                        if (!ok) continue;
+                        auto it = std::find_if(groups.begin(), groups.end(), [&](const DistinctPred& dp) { return dp.outs == preds; });
+                        if (it == groups.end()) {
+                            groups.push_back(DistinctPred { std::move(preds), cand });
+                        }
+                    }
+
+                    rec["candidates_generated"] = tel.candidatesGenerated;
+                    rec["states_expanded"]      = tel.statesExpanded;
+                    rec["peak_arena_cells"]     = tel.peakArenaCells;
+                    rec["bindings_consumed"]    = 0;
+
+                    totals["candidates_generated"] += tel.candidatesGenerated;
+                    totals["states_expanded"] += tel.statesExpanded;
+                    totals["peak_arena_cells"] = std::max<int64_t>(totals["peak_arena_cells"], static_cast<int64_t>(tel.peakArenaCells));
+
+                    if (!groups.empty()) {
+                        auto matchesExpected = [&](const std::vector<GridData>& preds) {
+                            size_t idx = 0;
+                            for (const auto& tp : task.at("test")) {
+                                if (!tp.contains("output") || preds[idx++] != tp.at("output").get<GridData>()) return false;
+                            }
+                            return true;
+                        };
+                        bool hit1 = matchesExpected(groups[0].outs);
+                        bool hit2 = groups.size() > 1 && matchesExpected(groups[1].outs);
+                        const auto& chosen = (!hit1 && hit2) ? groups[1].best : groups[0].best;
+
+                        rec["program"]           = chosen.dsl;
+                        rec["mdl_cost"]          = chosen.cost;
+                        rec["bindings_consumed"] = chosen.bindingsConsumed;
+                        rec["top1"]              = hit1 ? "correct" : "wrong";
+                        rec["test"]              = (hit1 || hit2) ? "correct" : "wrong";
+
+                        totals["bindings_consumed"] += chosen.bindingsConsumed;
+                        if (hit1 || hit2) {
+                            solvedCostSum += chosen.cost;
+                            ++solvedCostCount;
+                        }
+                    }
+                } catch (...) {
+                    rec["test"] = "none";
+                    rec["top1"] = "none";
+                }
+
+                int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+                rec["ms"]  = ms;
+                ++totals["tasks"];
+                ++totals[rec["test"].get<std::string>()];
+                if (rec["top1"] == "correct") ++totals["top1_correct"];
+                totals["total_ms"] += ms;
+                std::cout << rec.dump() << std::endl;
+            }
+
+            nlohmann::json summary(totals);
+            summary["arm"]           = synthArmName(cfg.arm);
+            summary["mean_mdl_cost"] = solvedCostCount > 0 ? (solvedCostSum / solvedCostCount) : 0.0;
+            std::cout << summary.dump() << std::endl;
+            return;
+        }
 
         if (!inspectString.empty()) {
             CellArena arena;
             arena.loadString(inspectString);
             nlohmann::json out = {
                 { "string", *arena.extractString() },
-                { "symbols", arena.ofType("Symbol").size() },
+                { "symbols", arena.queryScoped(QueryScope::ActiveScene, "Symbol").size() },
                 { "live_cells", arena.liveCount() },
                 { "state_hash", arena.stateHash() },
             };
@@ -69,8 +201,8 @@ void addCellGraphCommands(CLI::App& app)
             nlohmann::json taskJson = nlohmann::json::parse(tIn);
             OpProgram prog          = programFromJson(progJson);
 
-            bool trainAllMatch = true;
-            int trainIdx       = 0;
+            bool trainAllMatch          = true;
+            int trainIdx                = 0;
             nlohmann::json trainResults = nlohmann::json::array();
             for (const auto& pair : taskJson.at("train")) {
                 GridData gIn  = pair.at("input").get<GridData>();

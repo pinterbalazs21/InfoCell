@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -111,6 +112,14 @@ enum class OrderKind : uint8_t
     BySlotDesc
 };
 
+enum class QueryScope : uint8_t
+{
+    ActiveScene = 0,
+    OriginalInput,
+    EnvSlot,
+    AllArena
+};
+
 struct SlotEntry
 {
     SlotId slot = kNullSlot;
@@ -120,7 +129,7 @@ struct SlotEntry
 struct CellRecord
 {
     TypeId type = kNullType;
-    bool alive  = true;
+    bool alive  = false;
     std::vector<SlotEntry> slots;
 };
 
@@ -130,6 +139,8 @@ struct SymbolTable
     std::unordered_map<std::string, SlotId> slotLookup;
     std::vector<std::string> typeNames { "" };
     std::unordered_map<std::string, TypeId> typeLookup;
+    std::vector<std::string> textPool { "" };
+    std::unordered_map<std::string, uint32_t> textLookup;
 
     SlotId internSlot(std::string_view name);
     SlotId findSlot(std::string_view name) const;
@@ -138,11 +149,30 @@ struct SymbolTable
     TypeId internType(std::string_view name);
     TypeId findType(std::string_view name) const;
     const std::string& typeName(TypeId id) const;
+
+    uint32_t internText(std::string_view text);
+    const std::string& getText(uint32_t id) const;
 };
 
 class CellArena
 {
 public:
+    static constexpr size_t kPageShift = 6;
+    static constexpr size_t kPageSize  = 1ULL << kPageShift;
+    static constexpr size_t kPageMask  = kPageSize - 1;
+
+    struct Page
+    {
+        std::array<CellRecord, kPageSize> records;
+    };
+
+    struct Checkpoint
+    {
+        size_t numCells      = 0;
+        size_t journalPos    = 0;
+        uint64_t savedEpoch  = 0;
+    };
+
     CellArena();
     explicit CellArena(std::shared_ptr<SymbolTable> symbols);
 
@@ -154,9 +184,20 @@ public:
     TypeId findType(std::string_view name) const { return m_symbols->findType(name); }
     const std::string& typeName(TypeId id) const { return m_symbols->typeName(id); }
 
+    uint32_t internText(std::string_view text) { return m_symbols->internText(text); }
+    const std::string& getText(uint32_t id) const { return m_symbols->getText(id); }
+
     CellId env() const { return m_env; }
-    size_t cellCount() const { return m_cells.size() > 1 ? m_cells.size() - 1 : 0; }
+    CellId activeScene() const;
+    CellId originalInputScene() const;
+    size_t cellCount() const { return m_numCells > 1 ? m_numCells - 1 : 0; }
     size_t liveCount() const;
+    uint64_t mutationEpoch() const { return m_epoch; }
+    size_t sharedPageCountWith(const CellArena& other) const;
+
+    Checkpoint checkpoint();
+    void rollback(const Checkpoint& cp);
+    void clearJournal();
 
     CellId create(TypeId type);
     CellId create(std::string_view typeName);
@@ -182,9 +223,13 @@ public:
     void mapPut(CellId mapCell, int64_t key, Val val);
     bool mapHas(CellId mapCell, int64_t key) const;
     Val mapGet(CellId mapCell, int64_t key) const;
+    std::vector<std::pair<int64_t, Val>> mapEntries(CellId mapCell) const;
 
     std::vector<CellId> ofType(TypeId t) const;
     std::vector<CellId> ofType(std::string_view typeName) const;
+    std::vector<CellId> inScene(CellId sceneCell, TypeId t) const;
+    std::vector<CellId> inScene(CellId sceneCell, std::string_view typeName) const;
+    std::vector<CellId> queryScoped(QueryScope scope, std::string_view typeName, std::string_view envSlot = "") const;
     const std::vector<SlotEntry>& slotsOf(CellId c) const;
 
     CellId loadGrid(const GridData& g, ParseMode mode = ParseMode::Parts4, bool enrich = true);
@@ -195,16 +240,39 @@ public:
     std::optional<std::string> extractString(CellId strCell = kNullCell) const;
 
     uint64_t stateHash() const;
+    bool structurallyEqual(const CellArena& other) const;
     nlohmann::json summaryJson() const;
 
 private:
+    struct UndoEntry
+    {
+        enum Kind : uint8_t
+        {
+            SlotChange = 0,
+            AliveChange
+        } kind = SlotChange;
+        CellId cell = kNullCell;
+        SlotId slot = kNullSlot;
+        Val oldVal;
+        bool wasAlive = true;
+        std::vector<SlotEntry> oldSlots;
+    };
+
+    using TypeBuckets = std::vector<std::vector<CellId>>;
+
     void initStandardSymbols();
-    uint64_t hashValStructural(const Val& v, int depth) const;
+    const CellRecord& record(CellId c) const;
+    CellRecord& mutableRecord(CellId c);
+    TypeBuckets& mutableTypeBuckets();
 
     std::shared_ptr<SymbolTable> m_symbols;
-    std::vector<CellRecord> m_cells;
-    std::vector<std::vector<CellId>> m_byType;
-    CellId m_env = kNullCell;
+    std::vector<std::shared_ptr<Page>> m_pages;
+    std::shared_ptr<TypeBuckets> m_byType;
+    size_t m_numCells = 0;
+    CellId m_env      = kNullCell;
+    uint64_t m_epoch  = 0;
+    bool m_journaling = false;
+    std::vector<UndoEntry> m_journal;
 };
 
 struct ExprNode;
@@ -237,6 +305,8 @@ struct QueryNode
 {
     std::string typeName;
     PredPtr where;
+    QueryScope scope = QueryScope::ActiveScene;
+    std::string scopeSlot;
 };
 
 enum class ExprKind : uint8_t
@@ -255,12 +325,12 @@ enum class ExprKind : uint8_t
 
 struct ExprNode
 {
-    ExprKind kind = ExprKind::LitInt;
-    int64_t intVal = 0;
-    bool boolVal = false;
-    CellId cellVal = kNullCell;
+    ExprKind kind   = ExprKind::LitInt;
+    int64_t intVal  = 0;
+    bool boolVal    = false;
+    CellId cellVal  = kNullCell;
     std::string name;
-    ArithOp arith = ArithOp::Add;
+    ArithOp arith   = ArithOp::Add;
     ExprPtr lhs;
     ExprPtr rhs;
     QueryNode query;
@@ -274,7 +344,7 @@ struct ExprNode
     static ExprPtr mapGet(ExprPtr mapExpr, ExprPtr keyExpr);
     static ExprPtr binary(ArithOp op, ExprPtr a, ExprPtr b);
     static ExprPtr newCell(std::string typeName);
-    static ExprPtr unique(std::string typeName, PredPtr where);
+    static ExprPtr unique(std::string typeName, PredPtr where, QueryScope scope = QueryScope::ActiveScene, std::string scopeSlot = "");
 };
 
 enum class PredKind : uint8_t
@@ -292,8 +362,8 @@ enum class PredKind : uint8_t
 struct PredNode
 {
     PredKind kind = PredKind::LitBool;
-    bool boolVal = true;
-    CmpOp cmp = CmpOp::Eq;
+    bool boolVal  = true;
+    CmpOp cmp     = CmpOp::Eq;
     std::string slotName;
     ExprPtr lhs;
     ExprPtr rhs;
@@ -337,7 +407,7 @@ struct OpNode
     OpKind kind = OpKind::Seq;
     std::string name;
     std::string strArg;
-    int maxSteps = 32;
+    int maxSteps    = 32;
     EdgePolicy edge = EdgePolicy::Stop;
     OrderSpec order;
     QueryNode query;
@@ -369,7 +439,15 @@ struct OpProgram
     ParseMode parseMode = ParseMode::Parts4;
 };
 
+enum class NativeSupport : uint8_t
+{
+    FullParity = 0,
+    UnsupportedConstruct
+};
+
 CellId materializeProgramInArena(CellArena& arena, const OpProgram& prog);
+OpProgram reconstructProgramFromArena(const CellArena& arena, CellId progCell);
+
 bool executeProgram(CellArena& arena, const OpProgram& prog, int maxTicks = 20000);
 
 double programCost(const OpProgram& prog);
@@ -381,6 +459,7 @@ OpProgram programFromJson(const nlohmann::json& j);
 std::optional<GridData> replayGridProgramJson(const nlohmann::json& progJson, const GridData& input);
 std::optional<std::string> replayStringProgramJson(const nlohmann::json& progJson, std::string_view input);
 
+NativeSupport checkNativeOpSupport(const OpProgram& prog, std::string* reason = nullptr);
 bool executeCoreOnNativeOpActivator(World& w, CellArena& arena, const OpProgram& prog);
 
 } // namespace infocell::cells::graph

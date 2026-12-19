@@ -2,6 +2,7 @@
 #include <gtest/gtest.h>
 
 #include "cells/CellArena.h"
+#include "cells/CellGraphSolver.h"
 #include "cells/World.h"
 #include "util/Log.h"
 
@@ -357,6 +358,373 @@ TEST(CellArenaTest, NativeOpActivatorLoweringBitExactParity)
         EXPECT_EQ(afterSecondRun, afterFirstRun);
     }
     (void)liveBefore;
+}
+
+TEST(CellArenaTest, ReviewerProbe1_ActiveSceneQueryScopeIsolatesHistoricalBindings)
+{
+    GridData g = {
+        { 0, 2, 0, 3, 0, 4 },
+        { 5, 5, 5, 5, 5, 5 },
+        { 0, 6, 6, 0, 0, 0 },
+        { 0, 0, 0, 0, 7, 7 },
+        { 0, 0, 0, 0, 7, 7 },
+        { 0, 0, 0, 0, 0, 0 },
+    };
+
+    OpProgram cropOnly {
+        OpNode::crop(
+            ExprNode::unique("Panel", PredNode::compare(CmpOp::Eq, ExprNode::get(ExprNode::var("_"), "isLargest"), ExprNode::litBool(true))),
+            ParseMode::Parts4)
+    };
+
+    OpProgram bindThenCrop {
+        OpNode::seq({
+            OpNode::set(
+                ExprNode::env(),
+                "reg0",
+                ExprNode::unique("Object", PredNode::compare(CmpOp::Eq, ExprNode::get(ExprNode::var("_"), "color"), ExprNode::litInt(2)))),
+            OpNode::crop(
+                ExprNode::unique("Panel", PredNode::compare(CmpOp::Eq, ExprNode::get(ExprNode::var("_"), "isLargest"), ExprNode::litBool(true))),
+                ParseMode::Parts4),
+        })
+    };
+
+    CellArena withoutBind, withBind;
+    withoutBind.loadGrid(g);
+    withBind.loadGrid(g);
+
+    ASSERT_TRUE(executeProgram(withoutBind, cropOnly));
+    ASSERT_TRUE(executeProgram(withBind, bindThenCrop));
+
+    EXPECT_EQ(withoutBind.queryScoped(QueryScope::ActiveScene, "Object").size(), 2u);
+    EXPECT_EQ(withBind.queryScoped(QueryScope::ActiveScene, "Object").size(), 2u);
+    EXPECT_EQ(withoutBind.queryScoped(QueryScope::ActiveScene, "Pixel").size(), 24u);
+    EXPECT_EQ(withBind.queryScoped(QueryScope::ActiveScene, "Pixel").size(), 24u);
+
+    EXPECT_EQ(withBind.queryScoped(QueryScope::OriginalInput, "Object").size(), 6u);
+    EXPECT_EQ(withBind.queryScoped(QueryScope::EnvSlot, "Object", "reg0").size(), 1u);
+}
+
+TEST(CellArenaTest, ReviewerProbe2_RepeatTracksNonPixelObjectSlotMutationsAndStructuralEq)
+{
+    GridData g = {
+        { 0, 2, 2 },
+        { 0, 2, 2 },
+        { 0, 0, 0 },
+    };
+    CellArena arena;
+    arena.loadGrid(g);
+    auto objs = arena.queryScoped(QueryScope::ActiveScene, "Object");
+    ASSERT_EQ(objs.size(), 1u);
+    CellId obj = objs[0];
+    arena.set(obj, "count", Val::makeInt(0));
+
+    uint64_t hash0     = arena.stateHash();
+    CellArena baseline = arena;
+    EXPECT_TRUE(arena.structurallyEqual(baseline));
+
+    OpProgram repeatNonPixel {
+        OpNode::forEach(
+            "o",
+            QueryNode { "Object", nullptr, QueryScope::ActiveScene, "" },
+            OpNode::repeat(
+                OpNode::set(ExprNode::var("o"), "count", ExprNode::binary(ArithOp::Add, ExprNode::get(ExprNode::var("o"), "count"), ExprNode::litInt(1))),
+                PredNode::compare(CmpOp::Lt, ExprNode::get(ExprNode::var("o"), "count"), ExprNode::litInt(4)),
+                10))
+    };
+
+    ASSERT_TRUE(executeProgram(arena, repeatNonPixel));
+    EXPECT_EQ(arena.get(obj, "count").asInt(), 4);
+    EXPECT_NE(arena.stateHash(), hash0);
+    EXPECT_FALSE(arena.structurallyEqual(baseline));
+}
+
+TEST(CellArenaTest, ReviewerProbe3_StrictSnapshotForRejectsConflictingMapSet)
+{
+    GridData conflictingDominoes = {
+        { 2, 3, 0, 2, 4 },
+        { 0, 0, 0, 0, 0 },
+    };
+    GridData consistentDominoes = {
+        { 2, 3, 0, 2, 3 },
+        { 0, 0, 0, 0, 0 },
+    };
+
+    OpProgram buildMapStrict {
+        OpNode::forEach(
+            "d",
+            QueryNode { "Pair", nullptr, QueryScope::ActiveScene, "" },
+            OpNode::mapSet(
+                ExprNode::get(ExprNode::env(), "map0"),
+                ExprNode::get(ExprNode::var("d"), "from"),
+                ExprNode::get(ExprNode::var("d"), "to")),
+            OrderSpec { OrderKind::StrictConflictFree, "" })
+    };
+
+    CellArena badArena;
+    badArena.loadGrid(conflictingDominoes);
+    EXPECT_FALSE(executeProgram(badArena, buildMapStrict));
+
+    CellArena okArena;
+    okArena.loadGrid(consistentDominoes);
+    ASSERT_TRUE(executeProgram(okArena, buildMapStrict));
+    CellId mapId = okArena.get(okArena.env(), "map0").asRef();
+    ASSERT_NE(mapId, kNullCell);
+    EXPECT_EQ(okArena.mapGet(mapId, 2).asInt(), 3);
+}
+
+TEST(CellArenaTest, ReviewerProbe4_NativeOpActivatorEnforcesRepeatMaxStepsAndCapabilityMatrix)
+{
+    infocell::cells::World world(silenceTestLogs);
+
+    auto init = [](CellArena& a) {
+        CellId ctr = a.create("Counter");
+        a.set(ctr, "count", Val::makeInt(0));
+        a.set(a.env(), "reg0", Val::makeRef(ctr));
+    };
+
+    ExprPtr reg0 = ExprNode::get(ExprNode::env(), "reg0");
+    OpProgram boundedRepeat {
+        OpNode::repeat(
+            OpNode::set(reg0, "count", ExprNode::binary(ArithOp::Add, ExprNode::get(reg0, "count"), ExprNode::litInt(1))),
+            PredNode::compare(CmpOp::Lt, ExprNode::get(reg0, "count"), ExprNode::litInt(5)),
+            2)
+    };
+
+    std::string reason;
+    EXPECT_EQ(checkNativeOpSupport(boundedRepeat, &reason), NativeSupport::FullParity);
+
+    CellArena fastA, nativeA;
+    init(fastA);
+    init(nativeA);
+    ASSERT_TRUE(executeProgram(fastA, boundedRepeat));
+    ASSERT_TRUE(executeCoreOnNativeOpActivator(world, nativeA, boundedRepeat));
+
+    EXPECT_EQ(fastA.get(fastA.get(fastA.env(), "reg0").asRef(), "count").asInt(), 2);
+    EXPECT_EQ(nativeA.get(nativeA.get(nativeA.env(), "reg0").asRef(), "count").asInt(), 2);
+    EXPECT_EQ(fastA.stateHash(), nativeA.stateHash());
+
+    OpProgram unsupportedMapFor {
+        OpNode::forEach(
+            "d",
+            QueryNode { "Pair", nullptr },
+            OpNode::mapSet(ExprNode::get(ExprNode::env(), "map0"), ExprNode::litInt(1), ExprNode::litInt(2)))
+    };
+    EXPECT_EQ(checkNativeOpSupport(unsupportedMapFor, &reason), NativeSupport::UnsupportedConstruct);
+    EXPECT_EQ(reason, "OpKind::For");
+}
+
+TEST(CellArenaTest, ReviewerProbe5_CopyOnWritePageSharingAndCheckpointRollback)
+{
+    GridData g(24, std::vector<int>(24, 0));
+    g[3][3] = 4;
+    CellArena base;
+    base.loadGrid(g);
+
+    CellArena clone = base;
+    size_t totalPages = base.sharedPageCountWith(base);
+    EXPECT_GT(totalPages, 8u);
+    EXPECT_EQ(base.sharedPageCountWith(clone), totalPages);
+
+    clone.set(clone.env(), "reg0", Val::makeInt(123));
+    EXPECT_EQ(base.sharedPageCountWith(clone), totalPages - 1);
+    EXPECT_FALSE(base.has(base.env(), "reg0"));
+
+    uint64_t hashBefore = base.stateHash();
+    auto cp             = base.checkpoint();
+    CellId extra        = base.create("Scratch");
+    base.set(extra, "v", Val::makeInt(9));
+    base.set(base.env(), "reg1", Val::makeRef(extra));
+    EXPECT_NE(base.stateHash(), hashBefore);
+
+    base.rollback(cp);
+    EXPECT_FALSE(base.alive(extra));
+    EXPECT_FALSE(base.has(base.env(), "reg1"));
+    EXPECT_EQ(base.stateHash(), hashBefore);
+}
+
+TEST(CellArenaTest, ReviewerProbe6_AstAsCellsLosslessRoundTrip)
+{
+    OpProgram progA;
+    progA.parseMode = ParseMode::Multi8;
+    progA.root = OpNode::forEach(
+        "o",
+        QueryNode { "Object", PredNode::compare(CmpOp::Gt, ExprNode::get(ExprNode::var("o"), "area"), ExprNode::litInt(2)), QueryScope::OriginalInput, "" },
+        OpNode::set(ExprNode::var("o"), "tag", ExprNode::binary(ArithOp::Add, ExprNode::get(ExprNode::var("o"), "area"), ExprNode::litInt(3))),
+        OrderSpec { OrderKind::BySlotDesc, "area" });
+
+    OpProgram progB;
+    progB.parseMode = ParseMode::Multi8;
+    progB.root = OpNode::forEach(
+        "o",
+        QueryNode { "Object", PredNode::compare(CmpOp::Lt, ExprNode::get(ExprNode::var("o"), "area"), ExprNode::litInt(2)), QueryScope::ActiveScene, "" },
+        OpNode::set(ExprNode::var("o"), "tag", ExprNode::binary(ArithOp::Mul, ExprNode::get(ExprNode::var("o"), "area"), ExprNode::litInt(3))),
+        OrderSpec { OrderKind::StrictConflictFree, "" });
+
+    CellArena astArena;
+    CellId cellA = materializeProgramInArena(astArena, progA);
+    CellId cellB = materializeProgramInArena(astArena, progB);
+
+    OpProgram recA = reconstructProgramFromArena(astArena, cellA);
+    OpProgram recB = reconstructProgramFromArena(astArena, cellB);
+
+    EXPECT_EQ(programToJson(recA), programToJson(progA));
+    EXPECT_EQ(programToJson(recB), programToJson(progB));
+    EXPECT_NE(programToJson(recA), programToJson(recB));
+    EXPECT_EQ(formatProgram(recA), formatProgram(progA));
+    EXPECT_EQ(formatProgram(recB), formatProgram(progB));
+}
+
+TEST(CellArenaTest, Milestone2_FourArmComparison_DominoLegendCropAndRecolor)
+{
+    auto makeDemo = [](int c1, int d1, int c2, int d2) {
+        GridData inp = {
+            { c1, d1, 0, c1, d1, 0, c2, d2 },
+            { 0, 0, 0, 0, 0, 0, 0, 0 },
+            { 5, 5, 5, 5, 5, 5, 5, 5 },
+            { 0, c1, c1, 0, 0, 0, 0, 0 },
+            { 0, c1, 0, 0, c2, c2, 0, 0 },
+            { 0, 0, 0, 0, c2, c2, 0, 0 },
+            { 0, 0, 0, 0, 0, 0, 0, 0 },
+        };
+        GridData out = {
+            { 0, d1, d1, 0, 0, 0, 0, 0 },
+            { 0, d1, 0, 0, d2, d2, 0, 0 },
+            { 0, 0, 0, 0, d2, d2, 0, 0 },
+            { 0, 0, 0, 0, 0, 0, 0, 0 },
+        };
+        return std::make_pair(std::move(inp), std::move(out));
+    };
+
+    GridPairs train = {
+        makeDemo(2, 9, 4, 7),
+        makeDemo(3, 6, 8, 1),
+        makeDemo(1, 4, 7, 2),
+    };
+    auto [testIn, testOut] = makeDemo(6, 3, 9, 8);
+
+    SynthTelemetry telA, telB, telC, telD;
+    auto candsA = synthesizePrograms(train, SynthConfig { SynthArm::ArmA_GridOnly, 64, 8, true }, &telA);
+    auto candsB = synthesizePrograms(train, SynthConfig { SynthArm::ArmB_ImmutableInput, 64, 8, true }, &telB);
+    auto candsC = synthesizePrograms(train, SynthConfig { SynthArm::ArmC_ForwardBindings, 64, 8, true }, &telC);
+    auto candsD = synthesizePrograms(train, SynthConfig { SynthArm::ArmD_DemandObligations, 64, 8, true }, &telD);
+
+    EXPECT_TRUE(candsA.empty());
+    EXPECT_TRUE(candsB.empty());
+    ASSERT_FALSE(candsC.empty());
+    ASSERT_FALSE(candsD.empty());
+
+    EXPECT_EQ(*predictWithArm(candsC.front().program, testIn, SynthArm::ArmC_ForwardBindings), testOut);
+    EXPECT_EQ(*predictWithArm(candsD.front().program, testIn, SynthArm::ArmD_DemandObligations), testOut);
+    EXPECT_GE(candsD.front().bindingsConsumed, 1);
+    EXPECT_LT(telD.statesExpanded, telC.statesExpanded);
+}
+
+TEST(CellArenaTest, Milestone2_DemandAbductionOutperformsForwardAndInputOnRelationalHoleLegend)
+{
+    auto makeDemo = [](int colOneHole, int colTwoHoles) {
+        GridData inp = {
+            { colOneHole, colOneHole, colOneHole, 0, colTwoHoles, colTwoHoles, colTwoHoles, colTwoHoles, colTwoHoles },
+            { colOneHole, 0, colOneHole, 0, colTwoHoles, 0, colTwoHoles, 0, colTwoHoles },
+            { colOneHole, colOneHole, colOneHole, 0, colTwoHoles, colTwoHoles, colTwoHoles, colTwoHoles, colTwoHoles },
+            { 5, 5, 5, 5, 5, 5, 5, 5, 5 },
+            { 0, 8, 8, 8, 0, 0, 0, 0, 0 },
+            { 0, 8, 0, 8, 0, 8, 8, 8, 0 },
+            { 0, 8, 8, 8, 0, 8, 0, 8, 0 },
+            { 0, 0, 0, 0, 0, 8, 8, 8, 0 },
+            { 0, 0, 0, 0, 0, 8, 0, 8, 0 },
+            { 0, 0, 0, 0, 0, 8, 8, 8, 0 },
+        };
+        GridData out = {
+            { 0, colOneHole, colOneHole, colOneHole, 0, 0, 0, 0, 0 },
+            { 0, colOneHole, 0, colOneHole, 0, colTwoHoles, colTwoHoles, colTwoHoles, 0 },
+            { 0, colOneHole, colOneHole, colOneHole, 0, colTwoHoles, 0, colTwoHoles, 0 },
+            { 0, 0, 0, 0, 0, colTwoHoles, colTwoHoles, colTwoHoles, 0 },
+            { 0, 0, 0, 0, 0, colTwoHoles, 0, colTwoHoles, 0 },
+            { 0, 0, 0, 0, 0, colTwoHoles, colTwoHoles, colTwoHoles, 0 },
+        };
+        return std::make_pair(std::move(inp), std::move(out));
+    };
+
+    GridPairs train = {
+        makeDemo(2, 1),
+        makeDemo(4, 3),
+        makeDemo(7, 6),
+    };
+    auto [testIn, testOut] = makeDemo(9, 4);
+
+    auto candsA = synthesizePrograms(train, SynthConfig { SynthArm::ArmA_GridOnly, 64, 8, true });
+    auto candsB = synthesizePrograms(train, SynthConfig { SynthArm::ArmB_ImmutableInput, 64, 8, true });
+    auto candsC = synthesizePrograms(train, SynthConfig { SynthArm::ArmC_ForwardBindings, 64, 8, true });
+    auto candsD = synthesizePrograms(train, SynthConfig { SynthArm::ArmD_DemandObligations, 64, 8, true });
+
+    EXPECT_TRUE(candsA.empty());
+    EXPECT_TRUE(candsB.empty());
+    EXPECT_TRUE(candsC.empty());
+    ASSERT_FALSE(candsD.empty());
+
+    auto predD = predictWithArm(candsD.front().program, testIn, SynthArm::ArmD_DemandObligations);
+    ASSERT_TRUE(predD.has_value());
+    EXPECT_EQ(*predD, testOut);
+    EXPECT_EQ(candsD.front().bindingsConsumed, 1);
+}
+
+TEST(CellArenaTest, Milestone2_ArmB_ImmutableInputSolvesDirectOutsideScalarCue)
+{
+    auto makeDemo = [](int markerCol) {
+        GridData inp = {
+            { 0, markerCol, 0, 0, 0 },
+            { 5, 5, 5, 5, 5 },
+            { 0, 8, 8, 0, 0 },
+            { 0, 8, 0, 8, 0 },
+            { 0, 0, 0, 8, 0 },
+        };
+        GridData out = {
+            { 0, markerCol, markerCol, 0, 0 },
+            { 0, markerCol, 0, markerCol, 0 },
+            { 0, 0, 0, markerCol, 0 },
+        };
+        return std::make_pair(std::move(inp), std::move(out));
+    };
+
+    GridPairs train = { makeDemo(2), makeDemo(4), makeDemo(9) };
+    auto [testIn, testOut] = makeDemo(3);
+
+    auto candsA = synthesizePrograms(train, SynthConfig { SynthArm::ArmA_GridOnly, 64, 8, true });
+    auto candsB = synthesizePrograms(train, SynthConfig { SynthArm::ArmB_ImmutableInput, 64, 8, true });
+    auto candsD = synthesizePrograms(train, SynthConfig { SynthArm::ArmD_DemandObligations, 64, 8, true });
+
+    EXPECT_TRUE(candsA.empty());
+    ASSERT_FALSE(candsB.empty());
+    ASSERT_FALSE(candsD.empty());
+
+    EXPECT_EQ(candsB.front().bindingsConsumed, 0);
+    EXPECT_EQ(*predictWithArm(candsB.front().program, testIn, SynthArm::ArmB_ImmutableInput), testOut);
+    EXPECT_EQ(candsD.front().bindingsConsumed, 1);
+    EXPECT_EQ(*predictWithArm(candsD.front().program, testIn, SynthArm::ArmD_DemandObligations), testOut);
+}
+
+TEST(CellArenaTest, Milestone2_SameSizeHoleFillByContainerColorSynthesis)
+{
+    auto makeDemo = [](int c1, int c2) {
+        GridData inp = {
+            { 0, c1, c1, c1, 0, 0, 0, 0 },
+            { 0, c1, 0, c1, 0, c2, c2, c2 },
+            { 0, c1, c1, c1, 0, c2, 0, c2 },
+            { 0, 0, 0, 0, 0, c2, c2, c2 },
+        };
+        GridData out = inp;
+        out[1][2]    = c1;
+        out[2][6]    = c2;
+        return std::make_pair(std::move(inp), std::move(out));
+    };
+
+    GridPairs train = { makeDemo(2, 3), makeDemo(4, 8), makeDemo(6, 1) };
+    auto [testIn, testOut] = makeDemo(9, 7);
+
+    auto cands = synthesizePrograms(train, SynthConfig { SynthArm::ArmA_GridOnly, 64, 8, true });
+    ASSERT_FALSE(cands.empty());
+    EXPECT_EQ(*predictWithArm(cands.front().program, testIn, SynthArm::ArmA_GridOnly), testOut);
 }
 
 } // namespace
