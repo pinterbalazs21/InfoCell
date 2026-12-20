@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -79,6 +80,36 @@ std::vector<Term> sceneTerms(const std::vector<const CellArena*>& scenes, QueryS
 std::vector<int64_t> evaluateCells(const Term& term, const std::vector<CellRef>& cells, const std::string& var);
 std::vector<int64_t> evaluateScenes(const Term& term, const std::vector<const CellArena*>& scenes);
 
+struct Atom
+{
+    enum Kind : uint8_t
+    {
+        Is,
+        Eq,
+        Ge,
+        Le,
+        Ne,
+        Has,
+        HasNot,
+        SameRef,
+        OtherRef,
+        Same,
+        Other,
+        SameScene,
+        OtherScene
+    } kind;
+    uint32_t a = 0, b = 0;
+    int64_t value = 0;
+    double cost   = 0;
+};
+
+struct AtomMasks
+{
+    size_t words = 0, relational = 0;
+    std::vector<Atom> atoms;
+    std::vector<uint64_t> bits;
+};
+
 struct CellTable
 {
     std::string type, var;
@@ -87,13 +118,17 @@ struct CellTable
     std::vector<Term> terms, sceneColors;
     std::vector<std::vector<int64_t>> values, sceneValues;
     std::vector<std::vector<int64_t>> links;
+    mutable std::shared_ptr<const AtomMasks> atoms;
 };
 
-CellTable indexCells(std::string_view type, const std::string& var, std::vector<CellRef> cells, InductionStats* stats = nullptr);
-void keepSlots(CellTable& table, const std::set<std::string>& slots);
+CellTable indexCells(std::string_view type, const std::string& var, std::vector<CellRef> cells, InductionStats* stats = nullptr, const std::set<std::string>* slots = nullptr);
+const AtomMasks& atomsOf(const CellTable& table);
+PredPtr atomPred(const CellTable& table, const Atom& atom);
 std::vector<PredPtr> induceSelectors(const CellTable& table, const std::vector<size_t>& pos, const std::vector<size_t>& neg, int limit, bool rejectChance = false);
 std::vector<PredPtr> induceSelectors(std::string_view type, const std::string& var, const std::vector<CellRef>& pos, const std::vector<CellRef>& neg, int limit, InductionStats* stats = nullptr);
+std::vector<std::pair<PredPtr, std::vector<size_t>>> partialSelectors(const CellTable& table, const std::vector<size_t>& pos, const std::vector<size_t>& neg, int limit);
 std::vector<PredPtr> extremalSelectors(const std::vector<const CellArena*>& scenes, std::string_view type, const std::string& var);
+std::vector<ExprPtr> solveCellValues(const CellTable& table, const std::vector<size_t>& rows, const std::vector<int64_t>& goal, int limit, InductionStats* stats = nullptr);
 std::vector<ExprPtr> solveCellValues(std::string_view type, const std::string& var, const std::vector<CellRef>& cells, const std::vector<int64_t>& goal, int limit, InductionStats* stats = nullptr);
 std::vector<ExprPtr> solveSceneValues(const std::vector<const CellArena*>& scenes, const std::vector<int64_t>& goal, QueryScope emitScope, const std::vector<Box>* boxes, int limit, InductionStats* stats = nullptr);
 std::vector<ExprPtr> solveSizes(const std::vector<const CellArena*>& scenes, const std::vector<int64_t>& goal, const std::string& axis, int limit, InductionStats* stats = nullptr);

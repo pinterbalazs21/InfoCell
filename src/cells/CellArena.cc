@@ -1451,40 +1451,33 @@ void CellArena::enrichGridPercepts(CellId gridCell, ParseMode mode)
             set(o, "d8ShapeHash", Val::makeInt(dh));
         }
 
+        struct Extent
+        {
+            int64_t color, left, top, right, bottom;
+            int64_t box() const { return (right - left + 1) * (bottom - top + 1); }
+            bool holds(const Extent& o) const { return left <= o.left && right >= o.right && top <= o.top && bottom >= o.bottom && box() > o.box(); }
+        };
+        std::vector<Extent> extents;
+        for (CellId o : liveObjs)
+            extents.push_back({ get(o, "color").asInt(), get(o, "left").asInt(), get(o, "top").asInt(), get(o, "right").asInt(), get(o, "bottom").asInt() });
         for (size_t i = 0; i < liveObjs.size(); ++i) {
-            CellId twin   = kNullCell;
-            int twinCol   = -1;
-            int64_t myCol = get(liveObjs[i], "color").asInt();
-            for (size_t j = 0; j < liveObjs.size(); ++j) {
-                if (i == j || d8Hashes[j] != d8Hashes[i]) continue;
-                int64_t oc = get(liveObjs[j], "color").asInt();
-                if (oc == myCol) continue;
+            CellId twin     = kNullCell;
+            int64_t twinCol = -1;
+            for (size_t j = 0; j < liveObjs.size() && twinCol != -2; ++j) {
+                if (i == j || d8Hashes[j] != d8Hashes[i] || extents[j].color == extents[i].color) continue;
                 if (twinCol == -1) {
-                    twinCol = static_cast<int>(oc);
+                    twinCol = extents[j].color;
                     twin    = liveObjs[j];
-                } else if (twinCol != static_cast<int>(oc)) {
+                } else if (twinCol != extents[j].color) {
                     twinCol = -2;
                 }
             }
             if (twinCol >= 0) set(liveObjs[i], "twin", Val::makeRef(twin));
-
-            int64_t il = get(liveObjs[i], "left").asInt();
-            int64_t it = get(liveObjs[i], "top").asInt();
-            int64_t ir = get(liveObjs[i], "right").asInt();
-            int64_t ib = get(liveObjs[i], "bottom").asInt();
-            int64_t ia = (ir - il + 1) * (ib - it + 1);
-            for (size_t j = 0; j < liveObjs.size(); ++j) {
-                if (i == j) continue;
-                int64_t jl = get(liveObjs[j], "left").asInt();
-                int64_t jt = get(liveObjs[j], "top").asInt();
-                int64_t jr = get(liveObjs[j], "right").asInt();
-                int64_t jb = get(liveObjs[j], "bottom").asInt();
-                int64_t ja = (jr - jl + 1) * (jb - jt + 1);
-                if (jl <= il && jr >= ir && jt <= it && jb >= ib && ja > ia) {
+            for (size_t j = 0; j < liveObjs.size(); ++j)
+                if (i != j && extents[j].holds(extents[i])) {
                     set(liveObjs[i], "inBbox", Val::makeRef(liveObjs[j]));
                     break;
                 }
-            }
         }
     }
 
@@ -2035,10 +2028,73 @@ OpPtr OpNode::strReplace(std::string pat, std::string repl)
 
 namespace {
 
+struct QueryMemo
+{
+    using Group = std::pair<ValKind, int64_t>;
+    std::map<std::pair<const ExprNode*, CellId>, std::map<Group, std::vector<int64_t>>> ranks;
+    std::map<const ExprNode*, Val> values;
+    std::map<const ExprNode*, bool> closed;
+};
+
 struct BindMap : std::unordered_map<std::string, Val>
 {
     ExecutionTrace* trace = nullptr;
+    QueryMemo* memo       = nullptr;
 };
+
+bool closedPred(const PredPtr& p, std::string_view var);
+
+bool closedExpr(const ExprPtr& e, std::string_view var)
+{
+    if (!e)
+        return true;
+    if (e->kind == ExprKind::NewCell || (e->kind == ExprKind::VarRef && e->name != var))
+        return false;
+    bool query = e->kind == ExprKind::Aggregate || e->kind == ExprKind::Unique || e->kind == ExprKind::UniqueValue;
+    return closedExpr(e->lhs, var) && closedExpr(e->rhs, var) && (!query || closedPred(e->query.where, e->kind == ExprKind::Aggregate ? "$" : "_"));
+}
+
+bool closedPred(const PredPtr& p, std::string_view var)
+{
+    return !p || (closedExpr(p->lhs, var) && closedExpr(p->rhs, var) && closedExpr(p->extra, var) && closedPred(p->p1, var) && closedPred(p->p2, var));
+}
+
+const std::string* groupSlot(const ExprNode& e)
+{
+    auto& w = e.query.where;
+    if (!w || w->kind != PredKind::Compare || w->cmp != CmpOp::Eq || !w->lhs || !w->rhs || w->lhs->kind != ExprKind::GetSlot || w->rhs->kind != ExprKind::GetSlot)
+        return nullptr;
+    auto names = [](const ExprPtr& base, const std::string& var) { return base && base->kind == ExprKind::VarRef && base->name == var; };
+    bool same  = w->lhs->name == w->rhs->name && e.lhs && e.lhs->kind == ExprKind::VarRef;
+    return same && names(w->lhs->lhs, "$") && names(w->rhs->lhs, e.lhs->name) ? &w->lhs->name : nullptr;
+}
+
+Val groupedRank(const CellArena& arena, const ExprNode& e, CellId subject, QueryMemo& memo)
+{
+    auto number      = [](const Val& v) { return v.kind == ValKind::Int || v.kind == ValKind::Bool; };
+    auto* by         = groupSlot(e);
+    CellId owner     = e.query.scope == QueryScope::ActiveScene ? arena.get(subject, "sceneOwner").asRef() : kNullCell;
+    auto [it, fresh] = memo.ranks.try_emplace({ &e, owner });
+    auto groupOf     = [&](CellId c) {
+        Val v = by ? arena.get(c, *by) : Val::makeInt(0);
+        return QueryMemo::Group { v.kind, v.num };
+    };
+    if (fresh) {
+        for (CellId c : owner ? arena.inScene(owner, e.query.typeName) : arena.queryScoped(e.query.scope, e.query.typeName, e.query.scopeSlot))
+            if (Val v = arena.get(c, e.name); number(v))
+                if (auto group = groupOf(c); group.first != ValKind::Empty)
+                    it->second[group].push_back(v.num);
+        for (auto& [_, values] : it->second)
+            std::sort(values.begin(), values.end());
+    }
+    Val own    = arena.get(subject, e.name);
+    auto group = it->second.find(groupOf(subject));
+    if (group == it->second.end() || !number(own))
+        return Val::empty();
+    auto& values     = group->second;
+    auto [low, high] = std::equal_range(values.begin(), values.end(), own.num);
+    return Val::makeInt(e.agg == AggOp::RankDesc ? values.end() - high : e.agg == AggOp::RankAsc ? low - values.begin() : high - low);
+}
 
 struct SnapshotCollector
 {
@@ -2050,6 +2106,25 @@ bool evalPred(CellArena& arena, const PredPtr& p, const BindMap& vars);
 Val evalExpr(CellArena& arena, const ExprPtr& e, const BindMap& vars)
 {
     if (!e) return Val::empty();
+    if (vars.memo && (e->kind == ExprKind::Aggregate || e->kind == ExprKind::Unique || e->kind == ExprKind::UniqueValue)) {
+        auto [it, fresh] = vars.memo->closed.try_emplace(e.get(), false);
+        if (fresh)
+            it->second = closedExpr(e, "");
+        if (it->second) {
+            auto known = vars.memo->values.find(e.get());
+            if (known == vars.memo->values.end()) {
+                BindMap plain = vars;
+                plain.memo    = nullptr;
+                known         = vars.memo->values.emplace(e.get(), evalExpr(arena, e, plain)).first;
+            }
+            return known->second;
+        }
+        bool ranked = e->kind == ExprKind::Aggregate && (e->agg == AggOp::RankDesc || e->agg == AggOp::RankAsc || e->agg == AggOp::CountEq);
+        if (ranked && !e->name.empty() && (!e->query.where || groupSlot(*e))) {
+            Val subject = evalExpr(arena, e->lhs, vars);
+            return subject.kind == ValKind::Ref ? groupedRank(arena, *e, subject.asRef(), *vars.memo) : Val::empty();
+        }
+    }
     switch (e->kind) {
     case ExprKind::LitInt:
         return Val::makeInt(e->intVal);
@@ -2779,7 +2854,9 @@ bool execOp(CellArena& arena, const OpPtr& op, const BindMap& vars, int& ticksLe
 
     case OpKind::For: {
         std::vector<CellId> items;
+        QueryMemo memo;
         BindMap sub = vars;
+        sub.memo    = &memo;
         for (CellId c : arena.queryScoped(op->query.scope, op->query.typeName, op->query.scopeSlot)) {
             sub[op->name] = Val::makeRef(c);
             if (!op->query.where || evalPred(arena, op->query.where, sub)) {

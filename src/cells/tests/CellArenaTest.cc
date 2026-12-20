@@ -585,20 +585,21 @@ TEST(CellArenaTest, ReviewerProbe6_AstAsCellsLosslessRoundTrip)
 
 TEST(CellArenaTest, Milestone2_FourArmComparison_DominoLegendCropAndRecolor)
 {
-    auto makeDemo = [](int c1, int d1, int c2, int d2) {
+    auto makeDemo = [](int c1, int d1, int c2, int d2, bool swapped = false) {
+        int a = swapped ? c2 : c1, b = swapped ? c1 : c2, da = swapped ? d2 : d1, db = swapped ? d1 : d2;
         GridData inp = {
             { c1, d1, 0, c1, d1, 0, c2, d2 },
             { 0, 0, 0, 0, 0, 0, 0, 0 },
             { 5, 5, 5, 5, 5, 5, 5, 5 },
-            { 0, c1, c1, 0, 0, 0, 0, 0 },
-            { 0, c1, 0, 0, c2, c2, 0, 0 },
-            { 0, 0, 0, 0, c2, c2, 0, 0 },
+            { 0, a, a, 0, 0, 0, 0, 0 },
+            { 0, a, 0, 0, b, b, 0, 0 },
+            { 0, 0, 0, 0, b, b, 0, 0 },
             { 0, 0, 0, 0, 0, 0, 0, 0 },
         };
         GridData out = {
-            { 0, d1, d1, 0, 0, 0, 0, 0 },
-            { 0, d1, 0, 0, d2, d2, 0, 0 },
-            { 0, 0, 0, 0, d2, d2, 0, 0 },
+            { 0, da, da, 0, 0, 0, 0, 0 },
+            { 0, da, 0, 0, db, db, 0, 0 },
+            { 0, 0, 0, 0, db, db, 0, 0 },
             { 0, 0, 0, 0, 0, 0, 0, 0 },
         };
         return std::make_pair(std::move(inp), std::move(out));
@@ -606,7 +607,7 @@ TEST(CellArenaTest, Milestone2_FourArmComparison_DominoLegendCropAndRecolor)
 
     GridPairs train = {
         makeDemo(2, 9, 4, 7),
-        makeDemo(3, 6, 8, 1),
+        makeDemo(3, 6, 8, 1, true),
         makeDemo(1, 4, 7, 2),
     };
     auto [testIn, testOut] = makeDemo(6, 3, 9, 8);

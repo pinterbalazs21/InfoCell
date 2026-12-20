@@ -1,6 +1,8 @@
 #include "CellGraphInduction.h"
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
 #include <memory>
 #include <numeric>
@@ -61,14 +63,17 @@ struct Evaluator
         bool grouped = false;
         SlotId slot  = kNullSlot;
         SlotId group = kNullSlot;
+        int family   = 0;
     };
+    using RankTable = std::map<int64_t, std::vector<int64_t>>;
     std::map<const ExprNode*, RankShape> shapes;
-    std::map<std::tuple<const ExprNode*, const CellArena*, CellId>, std::map<int64_t, std::vector<int64_t>>> ranks;
+    std::map<std::tuple<std::string, QueryScope, SlotId, SlotId>, int> families;
+    std::map<std::tuple<int, const CellArena*, CellId>, RankTable> ranks;
     SlotId ownerSlot = kNullSlot;
     struct Hop
     {
-        std::vector<Val> first;
-        std::map<std::pair<const CellArena*, std::string>, std::map<CellId, int64_t>> second;
+        std::vector<size_t> at;
+        std::vector<std::pair<const CellArena*, CellId>> targets;
     };
     std::map<std::string, Hop> hops;
 
@@ -108,54 +113,74 @@ struct Evaluator
         return Val::empty();
     }
 
+    const RankShape* rankShape(const ExprPtr& e, const CellArena& a, const std::string& var)
+    {
+        if (e->kind != ExprKind::Aggregate || !isVar(e->lhs, var) || (e->agg != AggOp::RankDesc && e->agg != AggOp::RankAsc && e->agg != AggOp::CountEq))
+            return nullptr;
+        auto [it, fresh] = shapes.try_emplace(e.get());
+        auto& shape      = it->second;
+        if (fresh) {
+            auto w = e->query.where;
+            if (w && (w->kind != PredKind::Compare || w->cmp != CmpOp::Eq || !w->lhs || !w->rhs || w->lhs->kind != ExprKind::GetSlot || w->rhs->kind != ExprKind::GetSlot
+                      || !isVar(w->lhs->lhs, "$") || !isVar(w->rhs->lhs, var) || w->lhs->name != w->rhs->name))
+                shape.fast = false;
+            shape.slot    = a.findSlot(e->name);
+            shape.group   = w && shape.fast ? a.findSlot(w->lhs->name) : kNullSlot;
+            shape.grouped = w != nullptr;
+            shape.family  = families.try_emplace({ e->query.typeName, e->query.scope, shape.slot, shape.group }, static_cast<int>(families.size())).first->second;
+        }
+        return shape.fast ? &shape : nullptr;
+    }
+
+    const RankTable& rankTable(const ExprPtr& e, const RankShape& shape, const CellArena& a, CellId owner)
+    {
+        auto [it, fresh] = ranks.try_emplace({ shape.family, &a, owner });
+        if (fresh) {
+            for (CellId c : population(&a, e->query, owner))
+                if (int64_t x = valueOf(a.get(c, shape.slot)); x != kNoValue)
+                    it->second[shape.grouped ? valueOf(a.get(c, shape.group)) : 0].push_back(x);
+            for (auto& [_, xs] : it->second)
+                std::sort(xs.begin(), xs.end());
+        }
+        return it->second;
+    }
+
+    std::vector<int64_t> rankColumn(const ExprPtr& e, const RankShape& shape, const std::vector<CellRef>& cells)
+    {
+        std::vector<int64_t> out;
+        out.reserve(cells.size());
+        const CellArena* arena = nullptr;
+        CellId owner           = kNullCell;
+        const RankTable* table = nullptr;
+        for (auto& c : cells) {
+            int64_t s = valueOf(c.arena->get(c.id, shape.slot));
+            if (s == kNoValue) {
+                out.push_back(kNoValue);
+                continue;
+            }
+            CellId in = e->query.scope == QueryScope::ActiveScene ? c.arena->get(c.id, sceneOwner(*c.arena)).asRef() : kNullCell;
+            if (!table || c.arena != arena || in != owner)
+                table = &rankTable(e, shape, *(arena = c.arena), owner = in);
+            auto group = table->find(shape.grouped ? valueOf(c.arena->get(c.id, shape.group)) : 0);
+            if (group == table->end()) {
+                out.push_back(0);
+                continue;
+            }
+            auto& xs         = group->second;
+            auto [low, high] = std::equal_range(xs.begin(), xs.end(), s);
+            out.push_back(e->agg == AggOp::RankDesc ? xs.end() - high : e->agg == AggOp::RankAsc ? low - xs.begin() : high - low);
+        }
+        return out;
+    }
+
     int64_t value(const ExprPtr& e, const CellArena& a, CellId cell, const std::string& var)
     {
         bool handled = true;
         Val v        = resolve(e, a, cell, var, handled);
         if (handled)
             return valueOf(v);
-        if (e->kind == ExprKind::Aggregate && isVar(e->lhs, var) && (e->agg == AggOp::RankDesc || e->agg == AggOp::RankAsc || e->agg == AggOp::CountEq)) {
-            auto shapeIt = shapes.find(e.get());
-            if (shapeIt == shapes.end()) {
-                RankShape shape;
-                auto w = e->query.where;
-                if (w && (w->kind != PredKind::Compare || w->cmp != CmpOp::Eq || !w->lhs || !w->rhs || w->lhs->kind != ExprKind::GetSlot || w->rhs->kind != ExprKind::GetSlot
-                          || !isVar(w->lhs->lhs, "$") || !isVar(w->rhs->lhs, var) || w->lhs->name != w->rhs->name))
-                    shape.fast = false;
-                shape.slot    = a.findSlot(e->name);
-                shape.group   = w && shape.fast ? a.findSlot(w->lhs->name) : kNullSlot;
-                shape.grouped = w != nullptr;
-                shapeIt       = shapes.emplace(e.get(), shape).first;
-            }
-            auto& shape = shapeIt->second;
-            if (!shape.fast)
-                return valueOf(evaluateExpr(a, e, var, cell));
-            int64_t s = valueOf(a.get(cell, shape.slot));
-            if (s == kNoValue)
-                return kNoValue;
-            int64_t g    = shape.grouped ? valueOf(a.get(cell, shape.group)) : 0;
-            CellId owner = e->query.scope == QueryScope::ActiveScene ? a.get(cell, sceneOwner(a)).asRef() : kNullCell;
-            auto key     = std::make_tuple(e.get(), &a, owner);
-            auto rankIt  = ranks.find(key);
-            if (rankIt == ranks.end()) {
-                std::map<int64_t, std::vector<int64_t>> table;
-                for (CellId c : population(&a, e->query, owner)) {
-                    int64_t x = valueOf(a.get(c, shape.slot));
-                    if (x != kNoValue)
-                        table[shape.grouped ? valueOf(a.get(c, shape.group)) : 0].push_back(x);
-                }
-                for (auto& [_, xs] : table)
-                    std::sort(xs.begin(), xs.end());
-                rankIt = ranks.emplace(key, std::move(table)).first;
-            }
-            auto groupIt = rankIt->second.find(g);
-            if (groupIt == rankIt->second.end())
-                return 0;
-            auto& xs = groupIt->second;
-            auto lo  = std::lower_bound(xs.begin(), xs.end(), s) - xs.begin();
-            auto hi  = std::upper_bound(xs.begin(), xs.end(), s) - xs.begin();
-            return e->agg == AggOp::RankDesc ? static_cast<int64_t>(xs.size()) - hi : e->agg == AggOp::RankAsc ? lo : hi - lo;
-        }
+        if (auto* shape = rankShape(e, a, var))
+            return rankColumn(e, *shape, { { &a, cell, 0 } }).front();
         return valueOf(evaluateExpr(a, e, var, cell));
     }
 };
@@ -177,27 +202,30 @@ std::vector<int64_t> column(Evaluator& ev, const ExprPtr& e, const std::vector<C
     std::vector<std::string> path;
     if (slotPath(e, var, path) && path.size() == 2 && path[1] != "count") {
         auto& hop = ev.hops[path[0]];
-        if (hop.first.empty())
-            for (auto& c : cells)
-                hop.first.push_back(c.arena->get(c.id, path[0]));
-        const CellArena* arena            = nullptr;
-        std::map<CellId, int64_t>* values = nullptr;
-        SlotId slot                       = kNullSlot;
-        for (size_t i = 0; i < cells.size(); ++i) {
-            if (cells[i].arena != arena) {
-                arena  = cells[i].arena;
-                slot   = arena->findSlot(path[1]);
-                values = &hop.second[{ arena, path[1] }];
+        if (hop.at.empty()) {
+            std::map<std::pair<const CellArena*, CellId>, size_t> index;
+            for (auto& c : cells) {
+                Val v = c.arena->get(c.id, path[0]);
+                if (v.kind != ValKind::Ref) {
+                    hop.at.push_back(SIZE_MAX);
+                    continue;
+                }
+                auto [it, fresh] = index.try_emplace({ c.arena, v.asRef() }, hop.targets.size());
+                if (fresh)
+                    hop.targets.emplace_back(c.arena, v.asRef());
+                hop.at.push_back(it->second);
             }
-            if (hop.first[i].kind != ValKind::Ref) {
-                out.push_back(kNoValue);
-                continue;
-            }
-            auto [it, fresh] = values->emplace(hop.first[i].asRef(), kNoValue);
-            if (fresh)
-                it->second = valueOf(arena->get(it->first, slot));
-            out.push_back(it->second);
         }
+        std::vector<int64_t> values;
+        const CellArena* resolved = nullptr;
+        SlotId slot               = kNullSlot;
+        for (auto& [arena, id] : hop.targets) {
+            if (arena != resolved)
+                slot = (resolved = arena)->findSlot(path[1]);
+            values.push_back(valueOf(arena->get(id, slot)));
+        }
+        for (size_t at : hop.at)
+            out.push_back(at == SIZE_MAX ? kNoValue : values[at]);
         return out;
     }
     path.clear();
@@ -230,17 +258,13 @@ std::vector<int64_t> column(Evaluator& ev, const ExprPtr& e, const std::vector<C
         }
         return out;
     }
+    if (!cells.empty())
+        if (auto* shape = ev.rankShape(e, *cells.front().arena, var))
+            return ev.rankColumn(e, *shape, cells);
     for (auto& c : cells)
         out.push_back(ev.value(e, *c.arena, c.id, var));
     return out;
 }
-
-struct Atom
-{
-    PredPtr pred;
-    double cost = 0;
-    std::vector<char> truth;
-};
 
 bool sameClass(SlotType a, SlotType b)
 {
@@ -467,12 +491,21 @@ std::vector<PredPtr> extremalSelectors(const std::vector<const CellArena*>& scen
     return preds;
 }
 
-CellTable indexCells(std::string_view type, const std::string& var, std::vector<CellRef> cells, InductionStats* stats)
+CellTable indexCells(std::string_view type, const std::string& var, std::vector<CellRef> cells, InductionStats* stats, const std::set<std::string>* slots)
 {
     CellTable table { std::string(type), var, std::move(cells) };
     auto scenes  = arenasOf(table.cells);
     table.schema = discoverSchema(scenes, type);
     table.terms  = cellTerms(scenes, type, var);
+    if (slots) {
+        std::erase_if(table.terms, [&](const Term& t) {
+            std::vector<std::string> path;
+            return !slotPath(t.expr, var, path) || path.empty() || !slots->contains(path.front());
+        });
+        for (auto& s : table.schema)
+            if (!slots->contains(s.slot))
+                s.type = SlotType::Hidden;
+    }
     Evaluator ev;
     for (auto& t : table.terms)
         table.values.push_back(column(ev, t.expr, table.cells, var));
@@ -501,28 +534,6 @@ CellTable indexCells(std::string_view type, const std::string& var, std::vector<
     return table;
 }
 
-void keepSlots(CellTable& table, const std::set<std::string>& slots)
-{
-    size_t kept = 0;
-    for (size_t t = 0; t < table.terms.size(); ++t) {
-        std::vector<std::string> path;
-        if (!slotPath(table.terms[t].expr, table.var, path) || path.empty() || !slots.contains(path.front()))
-            continue;
-        if (kept != t) {
-            table.terms[kept]  = std::move(table.terms[t]);
-            table.values[kept] = std::move(table.values[t]);
-        }
-        ++kept;
-    }
-    table.terms.resize(kept);
-    table.values.resize(kept);
-    for (size_t s = 0; s < table.schema.size(); ++s)
-        if (!slots.contains(table.schema[s].slot)) {
-            table.schema[s].type = SlotType::Hidden;
-            table.links[s].clear();
-        }
-}
-
 std::vector<PredPtr> induceSelectors(std::string_view type, const std::string& var, const std::vector<CellRef>& pos, const std::vector<CellRef>& neg, int limit, InductionStats* stats)
 {
     if (pos.empty())
@@ -537,98 +548,110 @@ std::vector<PredPtr> induceSelectors(std::string_view type, const std::string& v
     return induceSelectors(indexCells(type, var, std::move(all), stats), yes, no, limit);
 }
 
-std::vector<PredPtr> induceSelectors(const CellTable& table, const std::vector<size_t>& pos, const std::vector<size_t>& neg, int limit, bool rejectChance)
+const AtomMasks& atomsOf(const CellTable& table)
 {
-    if (pos.empty())
-        return {};
-    if (neg.empty())
-        return { nullptr };
-    std::vector<size_t> all = pos;
-    all.insert(all.end(), neg.begin(), neg.end());
+    if (table.atoms)
+        return *table.atoms;
+    auto out     = std::make_shared<AtomMasks>();
     auto& terms  = table.terms;
     auto& schema = table.schema;
-    size_t np    = pos.size();
-    std::vector<Atom> atoms;
-    std::map<std::vector<char>, std::vector<Atom>> byTruth;
-    double tested = 1;
-    auto consider = [&](auto&& make, auto&& holds, double penalty) {
-        ++tested;
-        for (size_t i = 0; i < np; ++i)
-            if (!holds(all[i]))
-                return;
-        std::vector<char> truth(all.size(), 1);
-        bool separates = false;
-        for (size_t i = np; i < all.size(); ++i) {
-            truth[i]  = holds(all[i]) ? 1 : 0;
-            separates = separates || !truth[i];
-        }
-        if (!separates)
-            return;
-        PredPtr p  = make();
-        auto& same = byTruth[truth];
-        same.push_back({ p, predCostOf(p) + penalty, std::move(truth) });
-        std::stable_sort(same.begin(), same.end(), [](const Atom& x, const Atom& y) { return x.cost < y.cost; });
-        if (same.size() > 2)
-            same.pop_back();
+    size_t n     = table.cells.size();
+    size_t words = out->words = (n + 63) / 64;
+    auto add = [&](Atom::Kind kind, size_t a, size_t b, int64_t v, double cost) {
+        out->atoms.push_back({ kind, static_cast<uint32_t>(a), static_cast<uint32_t>(b), v, cost });
+        out->bits.resize(out->bits.size() + words);
+        return out->bits.data() + out->bits.size() - words;
     };
+    auto fill = [&](uint64_t* bits, auto&& holds) {
+        for (size_t i = 0; i < n; ++i)
+            if (holds(i))
+                bits[i / 64] |= uint64_t { 1 } << (i % 64);
+    };
+    auto literal = [](int64_t v) { return exprCostOf(E::litInt(v)); };
+    static const std::array<double, 17> literals = [&] {
+        std::array<double, 17> c {};
+        for (int v = 0; v < 17; ++v)
+            c[static_cast<size_t>(v)] = literal(v);
+        return c;
+    }();
+    static const double boolean = exprCostOf(E::litBool(true));
+    static const double equal = predCostOf(P::compare(CmpOp::Eq, nullptr, nullptr)), unequal = predCostOf(P::compare(CmpOp::Ne, nullptr, nullptr));
+    static const double negation = predCostOf(P::not_(nullptr));
+    auto lit = [&](int64_t v) { return literals[static_cast<size_t>(std::abs(v))]; };
 
     for (size_t t = 0; t < terms.size(); ++t) {
         auto& vals = table.values[t];
         auto kind  = terms[t].type;
-        auto e     = terms[t].expr;
-        if (kind == SlotType::Nominal || std::any_of(pos.begin(), pos.end(), [&](size_t i) { return vals[i] == kNoValue; }))
+        double at  = terms[t].cost;
+        if (kind == SlotType::Nominal)
             continue;
-        std::set<int64_t> posVals, negVals;
-        for (size_t i : pos)
-            posVals.insert(vals[i]);
+        std::map<int64_t, std::vector<uint64_t>> groups;
+        std::vector<uint64_t>* group = nullptr;
+        for (size_t i = 0; i < n; ++i) {
+            if (vals[i] == kNoValue)
+                continue;
+            if (!group || i == 0 || vals[i] != vals[i - 1]) {
+                group = &groups[vals[i]];
+                group->resize(words);
+            }
+            (*group)[i / 64] |= uint64_t { 1 } << (i % 64);
+        }
+        std::vector<uint64_t> every(words), below(words);
+        for (auto& [_, mask] : groups)
+            for (size_t w = 0; w < words; ++w)
+                every[w] |= mask[w];
+        auto put = [&](Atom::Kind k, int64_t v, double cost, auto&& word) {
+            uint64_t* bits = add(k, t, 0, v, cost);
+            for (size_t w = 0; w < words; ++w)
+                bits[w] = word(w);
+        };
         if (kind == SlotType::Bool) {
-            if (posVals.size() == 1) {
-                bool b = *posVals.begin() != 0;
-                consider([&] { return P::compare(CmpOp::Eq, e, E::litBool(b)); }, [&](size_t i) { return vals[i] != kNoValue && (vals[i] != 0) == b; }, b ? 0.0 : 0.1);
-            }
+            for (bool b : { false, true })
+                fill(add(Atom::Is, t, 0, b, equal + at + boolean + (b ? 0.0 : 0.1)), [&](size_t i) { return vals[i] != kNoValue && (vals[i] != 0) == b; });
             continue;
         }
-        for (size_t i : neg)
-            negVals.insert(vals[i]);
-        if (posVals.size() == 1 && std::abs(*posVals.begin()) <= 16) {
-            int64_t v = *posVals.begin();
-            consider([&] { return P::compare(CmpOp::Eq, e, E::litInt(v)); }, [&](size_t i) { return vals[i] == v; }, literalCost(kind, v));
-        }
-        if (kind == SlotType::Int) {
-            int64_t mn = *posVals.begin(), mx = *posVals.rbegin();
-            if (mn >= 1 && mn <= 9)
-                consider([&] { return P::compare(CmpOp::Ge, e, E::litInt(mn)); }, [&](size_t i) { return vals[i] != kNoValue && vals[i] >= mn; }, literalCost(kind, mn));
-            if (mx >= 0 && mx <= 9)
-                consider([&] { return P::compare(CmpOp::Le, e, E::litInt(mx)); }, [&](size_t i) { return vals[i] != kNoValue && vals[i] <= mx; }, literalCost(kind, mx));
-        }
-        if (kind == SlotType::Int || (kind == SlotType::Color && terms[t].depth == 1))
-            for (int64_t v : negVals) {
-                if (v == kNoValue || std::abs(v) > 9 || (kind == SlotType::Color && v < 0) || posVals.contains(v))
-                    continue;
-                consider([&] { return P::compare(CmpOp::Ne, e, E::litInt(v)); }, [&](size_t i) { return vals[i] != kNoValue && vals[i] != v; }, kind == SlotType::Color ? 0.1 : 0.05 + literalCost(kind, v));
+        for (auto& [v, mask] : groups)
+            if (std::abs(v) <= 16)
+                put(Atom::Eq, v, equal + at + lit(v) + literalCost(kind, v), [&](size_t w) { return mask[w]; });
+        if (kind == SlotType::Int)
+            for (auto& [v, mask] : groups) {
+                if (v >= 1 && v <= 9)
+                    put(Atom::Ge, v, unequal + at + lit(v) + literalCost(kind, v), [&](size_t w) { return every[w] & ~below[w]; });
+                for (size_t w = 0; w < words; ++w)
+                    below[w] |= mask[w];
+                if (v >= 0 && v <= 9)
+                    put(Atom::Le, v, unequal + at + lit(v) + literalCost(kind, v), [&](size_t w) { return below[w]; });
             }
+        if (kind == SlotType::Int || (kind == SlotType::Color && terms[t].depth == 1))
+            for (auto& [v, mask] : groups)
+                if (std::abs(v) <= 9 && (kind != SlotType::Color || v >= 0))
+                    put(Atom::Ne, v, unequal + at + lit(v) + (kind == SlotType::Color ? 0.1 : 0.05 + literalCost(kind, v)), [&](size_t w) { return every[w] & ~mask[w]; });
     }
+    out->relational = out->atoms.size();
 
     auto v       = E::var(table.var);
-    auto present = [&](const std::string& slot, const std::vector<int64_t>& vals) {
-        consider([&] { return P::has(v, slot); }, [&](size_t i) { return vals[i] != kNoValue; }, 0.0);
-        consider([&] { return P::not_(P::has(v, slot)); }, [&](size_t i) { return vals[i] == kNoValue; }, 0.1);
+    auto present = [&](size_t slot, const std::vector<int64_t>& vals) {
+        double cost = predCostOf(P::has(v, schema[slot].slot));
+        fill(add(Atom::Has, slot, 0, 0, cost), [&](size_t i) { return vals[i] != kNoValue; });
+        fill(add(Atom::HasNot, slot, 0, 0, cost + negation + 0.1), [&](size_t i) { return vals[i] == kNoValue; });
     };
     for (size_t s = 0; s < schema.size(); ++s)
         if (!table.links[s].empty())
-            present(schema[s].slot, table.links[s]);
+            present(s, table.links[s]);
     for (size_t t = 0; t < terms.size(); ++t)
         if (terms[t].depth == 1 && terms[t].expr->kind == ExprKind::GetSlot && isVar(terms[t].expr->lhs, table.var))
-            present(terms[t].expr->name, table.values[t]);
+            for (size_t s = 0; s < schema.size(); ++s)
+                if (schema[s].slot == terms[t].expr->name)
+                    present(s, table.values[t]);
 
-    auto relate = [&](const ExprPtr& a, const std::vector<int64_t>& va, const ExprPtr& b, const std::vector<int64_t>& vb) {
-        consider([&] { return P::compare(CmpOp::Eq, a, b); }, [&](size_t i) { return va[i] != kNoValue && va[i] == vb[i]; }, 0.0);
-        consider([&] { return P::compare(CmpOp::Ne, a, b); }, [&](size_t i) { return va[i] != kNoValue && vb[i] != kNoValue && va[i] != vb[i]; }, 0.1);
+    auto relate = [&](Atom::Kind kind, size_t a, const std::vector<int64_t>& va, size_t b, const std::vector<int64_t>& vb, double cost) {
+        fill(add(kind, a, b, 0, equal + cost), [&](size_t i) { return va[i] != kNoValue && va[i] == vb[i]; });
+        fill(add(static_cast<Atom::Kind>(kind + 1), a, b, 0, unequal + cost + 0.1), [&](size_t i) { return va[i] != kNoValue && vb[i] != kNoValue && va[i] != vb[i]; });
     };
     for (size_t a = 0; a < schema.size(); ++a)
         for (size_t b = a + 1; b < schema.size(); ++b)
-            if (schema[a].type == SlotType::Ref && schema[b].type == SlotType::Ref && schema[a].target == schema[b].target)
-                relate(E::get(v, schema[a].slot), table.links[a], E::get(v, schema[b].slot), table.links[b]);
+            if (schema[a].type == SlotType::Ref && schema[b].type == SlotType::Ref && schema[a].target == schema[b].target && !table.links[a].empty() && !table.links[b].empty())
+                relate(Atom::SameRef, a, table.links[a], b, table.links[b], exprCostOf(E::get(v, schema[a].slot)) + exprCostOf(E::get(v, schema[b].slot)));
 
     std::vector<size_t> related;
     auto linkColor = [&](size_t t) {
@@ -642,55 +665,111 @@ std::vector<PredPtr> induceSelectors(const CellTable& table, const std::vector<s
     for (size_t t = 0; t < terms.size(); ++t)
         if (terms[t].depth <= 2 && terms[t].expr->kind == ExprKind::GetSlot && !linkColor(t) && (isNumeric(terms[t].type) || terms[t].type == SlotType::Color) && ++(terms[t].type == SlotType::Color ? colors : numbers) <= 24)
             related.push_back(t);
+    std::vector<std::string> owner;
+    for (size_t t : related)
+        owner.push_back(formatExpr(terms[t].expr->lhs));
     for (size_t i = 0; i < related.size(); ++i) {
         auto& a = terms[related[i]];
         for (size_t j = i + 1; j < related.size(); ++j) {
-            auto& b       = terms[related[j]];
-            bool sameCell = formatExpr(a.expr->lhs) == formatExpr(b.expr->lhs);
-            if (!sameClass(a.type, b.type) || (isNumeric(a.type) && a.expr->name != b.expr->name && (a.type == SlotType::Coord || !sameCell)))
+            auto& b = terms[related[j]];
+            if (!sameClass(a.type, b.type) || (isNumeric(a.type) && a.expr->name != b.expr->name && (a.type == SlotType::Coord || owner[i] != owner[j])))
                 continue;
-            relate(a.expr, table.values[related[i]], b.expr, table.values[related[j]]);
+            relate(Atom::Same, related[i], table.values[related[i]], related[j], table.values[related[j]], a.cost + b.cost);
         }
         if (a.type == SlotType::Color)
             for (size_t s = 0; s < table.sceneColors.size(); ++s)
-                relate(a.expr, table.values[related[i]], table.sceneColors[s].expr, table.sceneValues[s]);
+                relate(Atom::SameScene, related[i], table.values[related[i]], s, table.sceneValues[s], a.cost + table.sceneColors[s].cost);
     }
+    table.atoms = out;
+    return *out;
+}
 
-    std::vector<Atom> alternatives;
-    for (auto& [_, same] : byTruth) {
-        atoms.push_back(same.front());
-        if (same.size() > 1)
-            alternatives.push_back(same[1]);
+PredPtr atomPred(const CellTable& table, const Atom& a)
+{
+    auto v    = E::var(table.var);
+    auto slot = [&](size_t s) { return E::get(v, table.schema[s].slot); };
+    switch (a.kind) {
+    case Atom::Is: return P::compare(CmpOp::Eq, table.terms[a.a].expr, E::litBool(a.value != 0));
+    case Atom::Eq: return P::compare(CmpOp::Eq, table.terms[a.a].expr, E::litInt(a.value));
+    case Atom::Ge: return P::compare(CmpOp::Ge, table.terms[a.a].expr, E::litInt(a.value));
+    case Atom::Le: return P::compare(CmpOp::Le, table.terms[a.a].expr, E::litInt(a.value));
+    case Atom::Ne: return P::compare(CmpOp::Ne, table.terms[a.a].expr, E::litInt(a.value));
+    case Atom::Has: return P::has(v, table.schema[a.a].slot);
+    case Atom::HasNot: return P::not_(P::has(v, table.schema[a.a].slot));
+    case Atom::SameRef: return P::compare(CmpOp::Eq, slot(a.a), slot(a.b));
+    case Atom::OtherRef: return P::compare(CmpOp::Ne, slot(a.a), slot(a.b));
+    case Atom::Same: return P::compare(CmpOp::Eq, table.terms[a.a].expr, table.terms[a.b].expr);
+    case Atom::Other: return P::compare(CmpOp::Ne, table.terms[a.a].expr, table.terms[a.b].expr);
+    case Atom::SameScene: return P::compare(CmpOp::Eq, table.terms[a.a].expr, table.sceneColors[a.b].expr);
+    case Atom::OtherScene: return P::compare(CmpOp::Ne, table.terms[a.a].expr, table.sceneColors[a.b].expr);
     }
-    std::stable_sort(atoms.begin(), atoms.end(), [](const Atom& x, const Atom& y) { return x.cost < y.cost; });
-    std::vector<std::pair<double, PredPtr>> cands;
-    auto excludesAll = [&](const Atom& a) {
-        return std::none_of(a.truth.begin() + static_cast<long>(np), a.truth.end(), [](char c) { return c; });
+    return nullptr;
+}
+
+std::vector<PredPtr> induceSelectors(const CellTable& table, const std::vector<size_t>& pos, const std::vector<size_t>& neg, int limit, bool rejectChance)
+{
+    if (pos.empty())
+        return {};
+    if (neg.empty())
+        return { nullptr };
+    auto& index  = atomsOf(table);
+    size_t words = index.words;
+    std::vector<uint64_t> yes(words), no(words);
+    for (size_t i : pos)
+        yes[i / 64] |= uint64_t { 1 } << (i % 64);
+    for (size_t i : neg)
+        no[i / 64] |= uint64_t { 1 } << (i % 64);
+    struct Hit
+    {
+        const Atom* atom;
+        std::vector<uint64_t> left;
+        bool excludes = false;
     };
-    double n = static_cast<double>(all.size()), k = static_cast<double>(np);
+    std::vector<Hit> hits;
+    double tested = 1 + static_cast<double>(index.atoms.size() - index.relational);
+    for (size_t a = 0; a < index.atoms.size(); ++a) {
+        const uint64_t* bits = index.bits.data() + a * words;
+        bool covers          = true;
+        for (size_t w = 0; w < words && covers; ++w)
+            covers = !(yes[w] & ~bits[w]);
+        if (!covers)
+            continue;
+        tested += a < index.relational;
+        Hit hit { &index.atoms[a], std::vector<uint64_t>(words) };
+        bool separates = false, any = false;
+        for (size_t w = 0; w < words; ++w) {
+            hit.left[w] = no[w] & bits[w];
+            any         = any || hit.left[w];
+            separates   = separates || hit.left[w] != no[w];
+        }
+        hit.excludes = !any;
+        if (separates)
+            hits.push_back(std::move(hit));
+    }
+    double n = static_cast<double>(pos.size() + neg.size()), k = static_cast<double>(pos.size());
     double evidence = rejectChance ? (std::lgamma(n + 1) - std::lgamma(k + 1) - std::lgamma(n - k + 1)) / std::log(2.0) : INFINITY;
     if (evidence <= std::log2(tested))
         return {};
-    for (auto& a : atoms)
-        if (excludesAll(a))
-            cands.emplace_back(a.cost, a.pred);
-    for (auto& a : alternatives)
-        if (excludesAll(a))
-            cands.emplace_back(a.cost + 0.05, a.pred);
-    if (static_cast<int>(cands.size()) < limit && evidence > 2 * std::log2(tested) - 1) {
-        std::vector<const Atom*> partial;
-        for (auto& a : atoms)
-            if (!excludesAll(a) && partial.size() < 32)
-                partial.push_back(&a);
+    std::stable_sort(hits.begin(), hits.end(), [](const Hit& x, const Hit& y) { return x.atom->cost < y.atom->cost; });
+    std::map<std::vector<uint64_t>, int> kept;
+    std::vector<std::pair<double, PredPtr>> cands;
+    std::vector<const Hit*> partial;
+    for (auto& h : hits) {
+        int order = kept[h.left]++;
+        if (h.excludes && order < 2)
+            cands.emplace_back(h.atom->cost + 0.05 * order, atomPred(table, *h.atom));
+        else if (!h.excludes && order == 0 && partial.size() < 32)
+            partial.push_back(&h);
+    }
+    if (static_cast<int>(cands.size()) < limit && evidence > 2 * std::log2(tested) - 1)
         for (size_t i = 0; i < partial.size(); ++i)
             for (size_t j = i + 1; j < partial.size(); ++j) {
-                bool cover = true;
-                for (size_t k = np; k < all.size() && cover; ++k)
-                    cover = !partial[i]->truth[k] || !partial[j]->truth[k];
-                if (cover)
-                    cands.emplace_back(partial[i]->cost + partial[j]->cost + 0.3, P::and_(partial[i]->pred, partial[j]->pred));
+                bool disjoint = true;
+                for (size_t w = 0; w < words && disjoint; ++w)
+                    disjoint = !(partial[i]->left[w] & partial[j]->left[w]);
+                if (disjoint)
+                    cands.emplace_back(partial[i]->atom->cost + partial[j]->atom->cost + 0.3, P::and_(atomPred(table, *partial[i]->atom), atomPred(table, *partial[j]->atom)));
             }
-    }
     std::stable_sort(cands.begin(), cands.end(), [](auto& a, auto& b) { return a.first < b.first; });
     std::vector<PredPtr> out;
     std::set<std::string> seen;
@@ -703,10 +782,63 @@ std::vector<PredPtr> induceSelectors(const CellTable& table, const std::vector<s
     return out;
 }
 
+std::vector<std::pair<PredPtr, std::vector<size_t>>> partialSelectors(const CellTable& table, const std::vector<size_t>& pos, const std::vector<size_t>& neg, int limit)
+{
+    std::vector<std::pair<PredPtr, std::vector<size_t>>> out;
+    auto& index = atomsOf(table);
+    std::vector<uint64_t> open(index.words), no(index.words);
+    for (size_t i : pos)
+        open[i / 64] |= uint64_t { 1 } << (i % 64);
+    for (size_t i : neg)
+        no[i / 64] |= uint64_t { 1 } << (i % 64);
+    auto own = [&](const Atom& a) {
+        std::vector<std::string> path;
+        return a.kind == Atom::Eq && slotPath(table.terms[a.a].expr, table.var, path) && path == std::vector<std::string> { "color" };
+    };
+    while (static_cast<int>(out.size()) < limit) {
+        size_t best = 0;
+        int gain    = 0;
+        for (size_t a = 0; a < index.atoms.size(); ++a) {
+            const uint64_t* bits = index.bits.data() + a * index.words;
+            int hits             = 0;
+            bool clean           = true;
+            for (size_t w = 0; w < index.words && clean; ++w) {
+                clean = !(bits[w] & no[w]);
+                hits += std::popcount(bits[w] & open[w]);
+            }
+            if (!clean || hits == 0 || hits < gain || (hits == gain && index.atoms[a].cost >= index.atoms[best].cost))
+                continue;
+            double n = static_cast<double>(neg.size() + static_cast<size_t>(hits)), k = hits;
+            if (!own(index.atoms[a]) && (std::lgamma(n + 1) - std::lgamma(k + 1) - std::lgamma(n - k + 1)) / std::log(2.0) <= std::log2(1.0 + static_cast<double>(index.atoms.size())))
+                continue;
+            best = a;
+            gain = hits;
+        }
+        if (!gain)
+            break;
+        const uint64_t* bits = index.bits.data() + best * index.words;
+        std::vector<size_t> part;
+        for (size_t i : pos)
+            if (bits[i / 64] >> (i % 64) & 1)
+                part.push_back(i);
+        for (size_t w = 0; w < index.words; ++w)
+            open[w] &= ~bits[w];
+        out.emplace_back(atomPred(table, index.atoms[best]), std::move(part));
+    }
+    return out;
+}
+
 std::vector<ExprPtr> solveCellValues(std::string_view type, const std::string& var, const std::vector<CellRef>& cells, const std::vector<int64_t>& goal, int limit, InductionStats* stats)
 {
+    std::vector<size_t> rows(cells.size());
+    std::iota(rows.begin(), rows.end(), 0);
+    return cells.empty() || cells.size() != goal.size() ? std::vector<ExprPtr> {} : solveCellValues(indexCells(type, var, cells), rows, goal, limit, stats);
+}
+
+std::vector<ExprPtr> solveCellValues(const CellTable& table, const std::vector<size_t>& rows, const std::vector<int64_t>& goal, int limit, InductionStats* stats)
+{
     std::vector<ExprPtr> out;
-    if (cells.empty() || cells.size() != goal.size())
+    if (rows.empty() || rows.size() != goal.size())
         return out;
     if (stats)
         ++stats->obligations;
@@ -717,21 +849,20 @@ std::vector<ExprPtr> solveCellValues(std::string_view type, const std::string& v
     };
     if (std::all_of(goal.begin(), goal.end(), [&](int64_t g) { return g == goal.front(); }))
         push(E::litInt(goal.front()));
-    auto scenes = arenasOf(cells);
-    auto terms  = cellTerms(scenes, type, var);
-    Evaluator ev;
+    auto& terms = table.terms;
+    std::vector<CellRef> cells;
+    for (size_t r : rows)
+        cells.push_back(table.cells[r]);
     std::vector<std::vector<int64_t>> values(terms.size());
-    std::map<std::vector<int64_t>, std::vector<size_t>> index;
+    std::vector<char> total(terms.size(), 1);
     for (size_t t = 0; t < terms.size(); ++t) {
-        values[t] = column(ev, terms[t].expr, cells, var);
-        if (std::find(values[t].begin(), values[t].end(), kNoValue) == values[t].end())
-            index[values[t]].push_back(t);
-    }
-    if (stats)
-        stats->termsIndexed += static_cast<int>(terms.size());
-    if (auto it = index.find(goal); it != index.end())
-        for (size_t t : it->second)
+        for (size_t r : rows) {
+            values[t].push_back(table.values[t][r]);
+            total[t] = total[t] && values[t].back() != kNoValue;
+        }
+        if (total[t] && values[t] == goal)
             push(terms[t].expr);
+    }
 
     std::map<size_t, int64_t> perDemo;
     bool demoConstant = true;
@@ -754,7 +885,7 @@ std::vector<ExprPtr> solveCellValues(std::string_view type, const std::string& v
 
     std::vector<size_t> ints;
     for (size_t t = 0; t < terms.size() && ints.size() < 16 && !(demoConstant && perDemo.size() > 1); ++t)
-        if (isNumeric(terms[t].type) && terms[t].depth == 1 && index.count(values[t]))
+        if (isNumeric(terms[t].type) && terms[t].depth == 1 && total[t])
             ints.push_back(t);
     for (size_t a = 0; a < ints.size() && static_cast<int>(out.size()) < limit; ++a)
         for (size_t b = 0; b < ints.size(); ++b)
@@ -774,7 +905,7 @@ std::vector<ExprPtr> solveCellValues(std::string_view type, const std::string& v
         for (auto& e : numericFromToolFinder(terms, values, goal, limit, stats))
             push(e);
     if (out.empty())
-        recordResidual(stats, "Need<" + std::string(type) + ".value>");
+        recordResidual(stats, "Need<" + table.type + ".value>");
     else if (stats)
         ++stats->solved;
     return out;

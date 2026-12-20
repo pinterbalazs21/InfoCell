@@ -11,6 +11,8 @@ add_library(cells-lib STATIC
     CellGraphInduction.h
     CellGraphRecovery.cc
     CellGraphRecovery.h
+    CellGraphSources.cc
+    CellGraphSources.h
     CellGraphSolver.cc
     CellGraphSolver.h
     Cells.cc
