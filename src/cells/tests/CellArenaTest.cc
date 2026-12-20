@@ -1406,6 +1406,113 @@ TEST(CellArenaTest, Milestone9_BlackIsTheSecondBackground)
     EXPECT_EQ(replayGridProgramJson(programToJson(result.front().program), input), expected) << result.front().dsl;
 }
 
+TEST(CellArenaTest, Milestone10_PanelsOverlayByPriority)
+{
+    std::mt19937 random(10);
+    auto pair = [&]() {
+        GridData x(3, std::vector<int>(11, 0)), y(3, std::vector<int>(3, 0));
+        for (int r = 0; r < 3; ++r) {
+            x[static_cast<size_t>(r)][3] = x[static_cast<size_t>(r)][7] = 5;
+            for (int c = 0; c < 3; ++c) {
+                std::array<int, 3> on { static_cast<int>(random() % 2), static_cast<int>(random() % 2), static_cast<int>(random() % 2) };
+                for (int k = 0; k < 3; ++k)
+                    x[static_cast<size_t>(r)][static_cast<size_t>(4 * k + c)] = on[static_cast<size_t>(k)] ? k + 1 : 0;
+                y[static_cast<size_t>(r)][static_cast<size_t>(c)] = on[2] ? 3 : on[0] ? 1 : on[1] ? 2 : 0;
+            }
+        }
+        return std::make_pair(x, y);
+    };
+    GridPairs train { pair(), pair(), pair(), pair() };
+    auto [input, expected] = pair();
+    auto result            = synthesizePrograms(train, {});
+    ASSERT_FALSE(result.empty());
+    EXPECT_EQ(replayGridProgramJson(programToJson(result.front().program), input), expected) << result.front().dsl;
+    EXPECT_NE(result.front().dsl.find("layer"), std::string::npos) << result.front().dsl;
+}
+
+TEST(CellArenaTest, Milestone10_ObjectsSlideUntilTheyTouch)
+{
+    auto pair = [](std::array<int, 2> anchor, std::array<int, 2> from, std::array<int, 2> to) {
+        GridData x(10, std::vector<int>(10, 0));
+        auto y     = x;
+        auto block = [](GridData& g, int r, int c) {
+            for (int i = 0; i < 2; ++i)
+                for (int j = 0; j < 2; ++j)
+                    g[static_cast<size_t>(r + i)][static_cast<size_t>(c + j)] = 8;
+        };
+        auto bend = [](GridData& g, int r, int c) {
+            g[static_cast<size_t>(r)][static_cast<size_t>(c)] = g[static_cast<size_t>(r + 1)][static_cast<size_t>(c)] = g[static_cast<size_t>(r + 1)][static_cast<size_t>(c + 1)] = 2;
+        };
+        block(x, anchor[0], anchor[1]);
+        block(y, anchor[0], anchor[1]);
+        bend(x, from[0], from[1]);
+        bend(y, to[0], to[1]);
+        return std::make_pair(x, y);
+    };
+    GridPairs train {
+        pair({ 4, 7 }, { 4, 1 }, { 4, 5 }),
+        pair({ 6, 3 }, { 1, 3 }, { 4, 3 }),
+        pair({ 2, 2 }, { 2, 6 }, { 2, 4 }),
+        pair({ 0, 2 }, { 5, 2 }, { 2, 2 }),
+    };
+    auto [input, expected] = pair({ 0, 5 }, { 7, 5 }, { 2, 5 });
+    auto result            = synthesizePrograms(train, {});
+    ASSERT_FALSE(result.empty());
+    EXPECT_EQ(replayGridProgramJson(programToJson(result.front().program), input), expected) << result.front().dsl;
+    EXPECT_NE(result.front().dsl.find("dock"), std::string::npos) << result.front().dsl;
+}
+
+TEST(CellArenaTest, Milestone10_PeriodicPatternUnderAMask)
+{
+    std::mt19937 random(7);
+    auto pair = [&](int ph, int pw, int top, int left) {
+        GridData tile(static_cast<size_t>(ph), std::vector<int>(static_cast<size_t>(pw)));
+        for (auto& row : tile)
+            for (auto& v : row)
+                v = 1 + static_cast<int>(random() % 4);
+        GridData y(10, std::vector<int>(10));
+        for (int r = 0; r < 10; ++r)
+            for (int c = 0; c < 10; ++c)
+                y[static_cast<size_t>(r)][static_cast<size_t>(c)] = tile[static_cast<size_t>(r % ph)][static_cast<size_t>(c % pw)];
+        auto x = y;
+        for (int r = top; r < top + 3; ++r)
+            for (int c = left; c < left + 4; ++c)
+                x[static_cast<size_t>(r)][static_cast<size_t>(c)] = 0;
+        return std::make_pair(x, y);
+    };
+    GridPairs train { pair(2, 3, 1, 2), pair(3, 2, 5, 5), pair(3, 3, 0, 6) };
+    auto [input, expected] = pair(2, 4, 6, 1);
+    auto result            = synthesizePrograms(train, {});
+    ASSERT_FALSE(result.empty());
+    EXPECT_EQ(replayGridProgramJson(programToJson(result.front().program), input), expected) << result.front().dsl;
+    EXPECT_NE(result.front().dsl.find("periodColor"), std::string::npos) << result.front().dsl;
+}
+
+TEST(CellArenaTest, Milestone10_ObjectsMoveByTheirOwnWidth)
+{
+    auto pair = [](std::vector<std::array<int, 4>> boxes) {
+        GridData x(9, std::vector<int>(14, 0));
+        auto y = x;
+        for (auto [r, c, w, h] : boxes)
+            for (int i = r; i < r + h; ++i)
+                for (int j = c; j < c + w; ++j) {
+                    x[static_cast<size_t>(i)][static_cast<size_t>(j)]     = 6;
+                    y[static_cast<size_t>(i)][static_cast<size_t>(j + w)] = 6;
+                }
+        return std::make_pair(x, y);
+    };
+    GridPairs train {
+        pair({ { 0, 0, 2, 2 }, { 4, 3, 3, 2 } }),
+        pair({ { 1, 1, 1, 3 }, { 5, 2, 4, 3 } }),
+        pair({ { 0, 5, 3, 1 }, { 3, 0, 2, 4 } }),
+    };
+    auto [input, expected] = pair({ { 0, 1, 4, 2 }, { 4, 2, 1, 1 }, { 6, 6, 2, 2 } });
+    auto result            = synthesizePrograms(train, {});
+    ASSERT_FALSE(result.empty());
+    EXPECT_EQ(replayGridProgramJson(programToJson(result.front().program), input), expected) << result.front().dsl;
+    EXPECT_NE(result.front().dsl.find("x.width"), std::string::npos) << result.front().dsl;
+}
+
 TEST(CellArenaTest, Milestone7_CanvasLearnsASelfSimilarPattern)
 {
     auto pair = [](GridData x) {

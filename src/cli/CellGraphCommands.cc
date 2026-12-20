@@ -208,6 +208,8 @@ void addCellGraphCommands(CLI::App& app)
 
                     rec["start_error"] = tel.startError;
                     rec["best_error"]  = tel.bestError;
+                    rec["best_program"] = tel.bestProgram;
+                    rec["background"]   = tel.background;
                     if (!tel.frames.empty()) {
                         std::string size = "right";
                         for (const auto& tp : task.at("test")) {

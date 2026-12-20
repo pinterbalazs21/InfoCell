@@ -627,6 +627,32 @@ void explainMotion(Board& board, const Emit& emit)
             }
         }
     }
+    if (moving.size() >= 2) {
+        std::vector<size_t> rows;
+        std::vector<CellSample> pos;
+        std::vector<int64_t> wantX, wantY;
+        for (auto& [sample, matches] : candidates)
+            if (matches.size() == 1) {
+                rows.push_back(static_cast<size_t>(std::find_if(all.begin(), all.end(), [&](auto& c) { return c.id == sample.id && c.arena == sample.arena; }) - all.begin()));
+                pos.push_back(sample);
+                wantX.push_back(matches.begin()->first);
+                wantY.push_back(matches.begin()->second);
+            }
+        auto docks = [&](const char* slot, const std::vector<int64_t>& want) {
+            for (size_t k = 0; k < pos.size(); ++k)
+                if (pos[k].arena->get(pos[k].id, slot).asInt(kNoValue) != want[k])
+                    return false;
+            return !pos.empty();
+        };
+        if (docks("dockDx", wantX) && docks("dockDy", wantY))
+            send(pos, E::get(E::var("x"), "dockDx"), E::get(E::var("x"), "dockDy"), false, EdgePolicy::Stop, false, nullptr);
+        if (groups.size() > 1) {
+            auto table = indexCells("Object", "x", all, board.stats);
+            auto xs = solveCellValues(table, rows, wantX, 1, board.stats), ys = solveCellValues(table, rows, wantY, 1, board.stats);
+            if (!xs.empty() && !ys.empty() && (xs.front()->kind != ExprKind::LitInt || ys.front()->kind != ExprKind::LitInt))
+                send(pos, xs.front(), ys.front(), false, EdgePolicy::Stop, false, nullptr);
+        }
+    }
     if (unique && node.frame && !node.prefix && caps.allowDemandBindings) {
         auto resolve = [&](const std::vector<int64_t>& vs) -> ExprPtr {
             if (std::all_of(vs.begin(), vs.end(), [&](auto v) { return v == vs.front(); }))

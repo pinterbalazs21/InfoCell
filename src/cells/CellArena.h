@@ -332,7 +332,7 @@ private:
 
     static constexpr size_t kPixelRefs   = 11;
     static constexpr size_t kPixelColors = 12;
-    static constexpr size_t kPixelLinks  = 8;
+    static constexpr size_t kPixelLinks  = 12;
 
     struct PixelRelations
     {
@@ -341,6 +341,8 @@ private:
         int width             = 0;
         std::vector<CellId> pixels;
         std::vector<std::array<CellId, kPixelRefs>> refs;
+        mutable std::vector<int8_t> period;
+        mutable bool periodKnown = false;
     };
 
     void initStandardSymbols();
@@ -373,6 +375,7 @@ private:
     std::array<SlotId, kPixelRefs> m_sPixelRefs {};
     std::array<SlotId, kPixelColors> m_sPixelColors {};
     std::array<SlotId, kPixelLinks> m_sPixelLinks {};
+    SlotId m_sPeriodColor    = kNullSlot;
     SlotId m_sSource         = kNullSlot;
     SlotId m_sPixels         = kNullSlot;
     TypeId m_tPixel          = kNullType;

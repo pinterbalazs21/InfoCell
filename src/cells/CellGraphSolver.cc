@@ -694,7 +694,17 @@ std::vector<SynthCandidate> synthesizeCore(const GridPairs& train, const SynthCa
         auto ts     = std::chrono::steady_clock::now();
         auto frames = discoverFrames(train, mode, inputs, 8);
         bool cropFits = std::any_of(frames.begin(), frames.end(), [](auto& f) { return f.cropOp && f.cropOp->kind == OpKind::CropToCell; });
-        if (!caps.eraseInputOnCrop && !cropFits)
+        auto layered  = std::all_of(train.begin(), train.end(), [](auto& pair) {
+            auto parts = [](int whole, int part) {
+                for (int gap : { 0, 1 })
+                    if ((whole + gap) % (part + gap) == 0)
+                        return (whole + gap) / (part + gap);
+                return 0;
+            };
+            int n = parts(gridW(pair.first), gridW(pair.second)) * parts(gridH(pair.first), gridH(pair.second));
+            return n >= 2 && n <= 4;
+        });
+        if (!caps.eraseInputOnCrop && (!cropFits || layered))
             for (auto& canvas : discoverCanvases(train, mode, inputs))
                 frames.push_back(std::move(canvas));
         for (auto& f : frames)

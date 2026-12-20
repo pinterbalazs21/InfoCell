@@ -39,7 +39,7 @@ uint64_t strHash(std::string_view s)
     return h;
 }
 
-constexpr std::array<std::string_view, 8> kLinkSlots { "tile", "block", "inset", "part", "tileX", "tileY", "bounce", "turned" };
+constexpr std::array<std::string_view, 12> kLinkSlots { "tile", "block", "inset", "part", "tileX", "tileY", "bounce", "turned", "layer0", "layer1", "layer2", "layer3" };
 
 int detectBackground(const GridData& g)
 {
@@ -192,6 +192,7 @@ void CellArena::initStandardSymbols()
              { "Object", "isHollowFrame", T::Bool, "" }, { "Object", "isRect", T::Bool, "" }, { "Object", "isLine", T::Bool, "" }, { "Object", "touchesBorder", T::Bool, "" },
              { "Object", "shapeHash", T::Nominal, "" }, { "Object", "d8ShapeHash", T::Nominal, "" },
              { "Object", "twin", T::Ref, "Object" }, { "Object", "inBbox", T::Ref, "Object" }, { "Object", "inside", T::Ref, "Hole" },
+             { "Object", "dockDx", T::Hidden, "" }, { "Object", "dockDy", T::Hidden, "" },
              { "Object", "holes", T::Set, "Hole" }, { "Object", "pixels", T::Hidden, "Pixel" },
              { "Hole", "area", T::Int, "" }, { "Hole", "left", T::Coord, "" }, { "Hole", "top", T::Coord, "" }, { "Hole", "right", T::Coord, "" }, { "Hole", "bottom", T::Coord, "" },
              { "Hole", "width", T::Int, "" }, { "Hole", "height", T::Int, "" }, { "Hole", "islandCount", T::Int, "" },
@@ -209,8 +210,9 @@ void CellArena::initStandardSymbols()
              { "Pixel", "seenUpLeft", T::Ref, "Object" }, { "Pixel", "seenUpRight", T::Ref, "Object" }, { "Pixel", "seenDownLeft", T::Ref, "Object" }, { "Pixel", "seenDownRight", T::Ref, "Object" },
              { "Pixel", "leftColor", T::Color, "" }, { "Pixel", "rightColor", T::Color, "" }, { "Pixel", "upColor", T::Color, "" }, { "Pixel", "downColor", T::Color, "" },
              { "Pixel", "upLeftColor", T::Color, "" }, { "Pixel", "upRightColor", T::Color, "" }, { "Pixel", "downLeftColor", T::Color, "" }, { "Pixel", "downRightColor", T::Color, "" },
-             { "Pixel", "mirrorXColor", T::Color, "" }, { "Pixel", "mirrorYColor", T::Color, "" }, { "Pixel", "halfTurnColor", T::Color, "" }, { "Pixel", "transposeColor", T::Color, "" },
+             { "Pixel", "periodColor", T::Color, "" }, { "Pixel", "mirrorXColor", T::Color, "" }, { "Pixel", "mirrorYColor", T::Color, "" }, { "Pixel", "halfTurnColor", T::Color, "" }, { "Pixel", "transposeColor", T::Color, "" },
              { "Pixel", "tile", T::Ref, "Pixel" }, { "Pixel", "block", T::Ref, "Pixel" }, { "Pixel", "inset", T::Ref, "Pixel" }, { "Pixel", "bounce", T::Ref, "Pixel" }, { "Pixel", "turned", T::Ref, "Pixel" }, { "Pixel", "part", T::Ref, "Panel" },
+             { "Pixel", "layer0", T::Ref, "Pixel" }, { "Pixel", "layer1", T::Ref, "Pixel" }, { "Pixel", "layer2", T::Ref, "Pixel" }, { "Pixel", "layer3", T::Ref, "Pixel" },
              { "Pixel", "tileX", T::Coord, "" }, { "Pixel", "tileY", T::Coord, "" } })
         if (m_symbols->declaredType(type, slot) == SlotType::Unknown)
             m_symbols->declare(type, slot, kind, target);
@@ -230,6 +232,7 @@ void CellArena::initStandardSymbols()
                           internSlot("upLeftColor"), internSlot("upRightColor"), internSlot("downLeftColor"), internSlot("downRightColor") };
     for (size_t i = 0; i < kPixelLinks; ++i)
         m_sPixelLinks[i] = internSlot(kLinkSlots[i]);
+    m_sPeriodColor = internSlot("periodColor");
     m_sSource = internSlot("source");
     m_sPixels = internSlot("pixels");
     if (m_byType->size() < m_symbols->typeNames.size()) {
@@ -594,12 +597,97 @@ Val CellArena::pixelLink(CellId c, size_t link) const
     case 4: return Val::makeInt(x / sw);
     case 5: return Val::makeInt(y / sh);
     case 6: return pixel((x / sw) % 2 ? sw - 1 - x % sw : x % sw, (y / sh) % 2 ? sh - 1 - y % sh : y % sh);
-    default: return pixel(y % sw, x % sh);
+    case 7: return pixel(y % sw, x % sh);
+    default:
+        for (int gap : { 0, 1 }) {
+            int across = (sw + gap) / (w + gap), down = (sh + gap) / (h + gap), k = static_cast<int>(link) - 8;
+            if (across * (w + gap) != sw + gap || down * (h + gap) != sh + gap || across * down < 2 || across * down > 4)
+                continue;
+            return k < across * down ? pixel(x + k % across * (w + gap), y + k / across * (h + gap)) : Val::empty();
+        }
+        return Val::empty();
     }
+}
+
+std::vector<int8_t> periodicPattern(const std::vector<int>& g, int w, int h)
+{
+    std::array<int, 10> present {};
+    for (int c : g)
+        if (c >= 0 && c < 10)
+            ++present[static_cast<size_t>(c)];
+    std::vector<int8_t> out;
+    for (int mask = -1; mask < 10; ++mask) {
+        if (mask >= 0 && !present[static_cast<size_t>(mask)])
+            continue;
+        auto periodic = [&](int period, int lines, int length, auto&& at) {
+            std::vector<int> first(static_cast<size_t>(period));
+            for (int line = 0; line < lines; ++line) {
+                std::fill(first.begin(), first.end(), -1);
+                for (int i = 0; i < length; ++i) {
+                    int c = at(line, i);
+                    if (c == mask)
+                        continue;
+                    auto& v = first[static_cast<size_t>(i % period)];
+                    if (v >= 0 && v != c)
+                        return false;
+                    v = c;
+                }
+            }
+            return true;
+        };
+        std::vector<char> across(static_cast<size_t>(w + 1)), down(static_cast<size_t>(h + 1));
+        for (int pw = 1; pw <= w; ++pw)
+            across[static_cast<size_t>(pw)] = periodic(pw, h, w, [&](int y, int x) { return g[static_cast<size_t>(y * w + x)]; });
+        for (int ph = 1; ph <= h; ++ph)
+            down[static_cast<size_t>(ph)] = periodic(ph, w, h, [&](int x, int y) { return g[static_cast<size_t>(y * w + x)]; });
+        int best = INT32_MAX;
+        for (int ph = 1; ph <= h; ++ph)
+            for (int pw = 1; pw <= w; ++pw) {
+                if (!across[static_cast<size_t>(pw)] || !down[static_cast<size_t>(ph)] || ph * pw >= best || ph * pw < 2 || 2 * ph * pw > w * h)
+                    continue;
+                std::vector<int8_t> cell(static_cast<size_t>(ph * pw), -1);
+                bool ok = true;
+                for (int y = 0; y < h && ok; ++y)
+                    for (int x = 0; x < w && ok; ++x) {
+                        int c = g[static_cast<size_t>(y * w + x)];
+                        if (c == mask)
+                            continue;
+                        auto& v = cell[static_cast<size_t>(y % ph * pw + x % pw)];
+                        ok      = v < 0 || v == c;
+                        v       = static_cast<int8_t>(c);
+                    }
+                if (!ok || std::find(cell.begin(), cell.end(), -1) != cell.end() || std::all_of(cell.begin(), cell.end(), [&](int8_t v) { return v == cell.front(); }))
+                    continue;
+                best = ph * pw;
+                out.resize(g.size());
+                for (int y = 0; y < h; ++y)
+                    for (int x = 0; x < w; ++x)
+                        out[static_cast<size_t>(y * w + x)] = cell[static_cast<size_t>(y % ph * pw + x % pw)];
+            }
+        if (!out.empty())
+            return out;
+    }
+    return out;
 }
 
 Val CellArena::pixelRelation(CellId c, SlotId s) const
 {
+    if (s == m_sPeriodColor) {
+        CellId grid = get(c, m_sSceneOwner).asRef();
+        auto index  = get(c, m_sIndex).asInt(-1);
+        if (grid == kNullCell || index < 0)
+            return Val::empty();
+        auto& rel = ensurePixelRelations(grid);
+        if (!rel.periodKnown) {
+            std::vector<int> g;
+            for (CellId px : rel.pixels)
+                g.push_back(static_cast<int>(get(px, m_sColor).asInt()));
+            int w           = rel.width;
+            rel.period      = w ? periodicPattern(g, w, static_cast<int>(g.size()) / w) : std::vector<int8_t> {};
+            rel.periodKnown = true;
+        }
+        return static_cast<size_t>(index) < rel.period.size() ? Val::makeInt(rel.period[static_cast<size_t>(index)]) : Val::empty();
+    }
     auto ref   = std::find(m_sPixelRefs.begin(), m_sPixelRefs.end(), s);
     auto color = std::find(m_sPixelColors.begin(), m_sPixelColors.end(), s);
     if (ref == m_sPixelRefs.end() && color == m_sPixelColors.end()) {
@@ -1479,6 +1567,43 @@ void CellArena::enrichGridPercepts(CellId gridCell, ParseMode mode)
                     break;
                 }
         }
+    }
+
+    for (size_t i = 0; i < objCells.size() && mode != ParseMode::ByColor; ++i) {
+        std::vector<std::pair<int, int>> cells;
+        for (CellId px : get(objCells[i], "pixels").items)
+            cells.emplace_back(static_cast<int>(get(px, "x").asInt()), static_cast<int>(get(px, "y").asInt()));
+        int best = INT32_MAX, bx = 0, by = 0;
+        CellId dock = kNullCell;
+        bool tie    = false;
+        for (int d = 0; d < 8 && (d < 4 || dock == kNullCell); ++d) {
+            for (int k = 1; k < std::max(w, h); ++k) {
+                int hit = -2;
+                for (auto [x, y] : cells) {
+                    int u = x + kDx[d] * k, v = y + kDy[d] * k;
+                    if (u < 0 || v < 0 || u >= w || v >= h) {
+                        hit = -1;
+                        break;
+                    }
+                    if (int o = objAt[static_cast<size_t>(v * w + u)]; o >= 0 && o != static_cast<int>(i))
+                        hit = o;
+                }
+                if (hit == -2)
+                    continue;
+                if (hit >= 0 && k - 1 <= best) {
+                    tie  = k - 1 == best;
+                    best = k - 1;
+                    dock = objCells[static_cast<size_t>(hit)];
+                    bx   = kDx[d] * best;
+                    by   = kDy[d] * best;
+                }
+                break;
+            }
+        }
+        if (dock == kNullCell || tie)
+            continue;
+        set(objCells[i], "dockDx", Val::makeInt(bx));
+        set(objCells[i], "dockDy", Val::makeInt(by));
     }
 
     for (CellId hc : liveHoles) {
