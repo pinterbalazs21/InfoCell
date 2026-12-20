@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "CellArena.h"
+#include "CellGraphInduction.h"
 
 namespace infocell::cells::graph {
 
@@ -39,6 +40,15 @@ struct SynthCandidate
     std::string dsl;
     double cost          = 0.0;
     int bindingsConsumed = 0;
+    int foldsRecovered   = 0;
+};
+
+struct FoldFit
+{
+    size_t fold = 0;
+    OpProgram program;
+    double cost = 0;
+    bool hit    = false;
 };
 
 struct SynthTelemetry
@@ -58,6 +68,7 @@ struct SynthTelemetry
     int lopoTop1         = 0;
     int lopoPass2        = 0;
     int lopoCoverage     = 0;
+    int lopoSilent       = 0;
     int deepestRound     = 0;
     bool exhausted       = false;
     uint64_t pageDetaches = 0;
@@ -66,6 +77,10 @@ struct SynthTelemetry
     int64_t branchUs      = 0;
     int64_t hashUs        = 0;
     int64_t replayUs      = 0;
+    int projectedIslands  = 0;
+    int slackSteps        = 0;
+    InductionStats induction;
+    std::vector<FoldFit> foldFits;
 };
 
 enum class SearchDirection : uint8_t
@@ -88,6 +103,7 @@ struct SynthCapabilities
     int maxForwardBinds          = 8;
     int rounds                   = 3;
     int beam                     = 6;
+    int slack                    = 0;
 };
 
 struct SynthConfig
@@ -96,9 +112,11 @@ struct SynthConfig
     int maxStates       = 64;
     int maxForwardBinds = 8;
     bool verifyLopo     = true;
+    bool auditFolds     = false;
     int rounds          = 3;
     int beam            = 6;
     bool matchedMaps    = false;
+    int slack           = 0;
 };
 
 SynthCapabilities capabilitiesFor(const SynthConfig& cfg);

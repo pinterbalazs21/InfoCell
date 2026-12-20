@@ -88,6 +88,8 @@ protected:
     CellI* m_lastBlock          = nullptr;
     Ast::Scope* m_scope         = nullptr;
     Ast::Scope* m_resolvedScope = nullptr;
+    List* m_emptyName           = nullptr;
+    List* m_emptyList           = nullptr;
 
     TrieMap m_earlyStructs;
     TrieMap m_earlyEnumValues;

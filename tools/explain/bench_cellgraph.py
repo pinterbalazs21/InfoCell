@@ -3,6 +3,7 @@ import concurrent.futures
 import hashlib
 import json
 import os
+import re
 import subprocess
 import time
 from collections import Counter
@@ -30,6 +31,13 @@ def split(mode):
         return new[:200], ARC2 / "training"
     if mode == "arc1":
         return ids_in(ARC1), ARC1
+    if mode == "arc2":
+        return ids_in(ARC2 / "training"), ARC2 / "training"
+    if mode == "official":
+        seen = set(re.findall(r"ARC-2 evaluation ([a-f0-9]{8}) ", (ROOT / "notes.txt").read_text()))
+        ids = [t for t in ids_in(ARC2 / "evaluation") if t not in seen]
+        assert len(ids) == 119
+        return ids, ARC2 / "evaluation"
     raise ValueError(mode)
 
 
@@ -111,7 +119,7 @@ def run_arm(mode, arm, budget, workers, chunk, matched=False):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["dev", "sealed", "arc1"])
+    ap.add_argument("mode", choices=["dev", "sealed", "arc1", "arc2", "official"])
     ap.add_argument("--arms", nargs="+", default=["A", "B", "C", "D"])
     ap.add_argument("--budget", type=int, default=64)
     ap.add_argument("--workers", type=int, default=14)

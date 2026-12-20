@@ -134,6 +134,26 @@ struct CellRecord
     std::vector<SlotEntry> slots;
 };
 
+enum class SlotType : uint8_t
+{
+    Unknown = 0,
+    Int,
+    Bool,
+    Color,
+    Nominal,
+    Ref,
+    Set,
+    Hidden,
+    Coord
+};
+
+struct SlotDecl
+{
+    std::string slot;
+    SlotType type = SlotType::Unknown;
+    std::string target;
+};
+
 struct SymbolTable
 {
     std::vector<std::string> slotNames { "" };
@@ -153,6 +173,10 @@ struct SymbolTable
 
     uint32_t internText(std::string_view text);
     const std::string& getText(uint32_t id) const;
+
+    std::unordered_map<TypeId, std::vector<SlotDecl>> declarations;
+    void declare(std::string_view type, std::string_view slot, SlotType kind, std::string_view target = "");
+    SlotType declaredType(std::string_view type, std::string_view slot) const;
 };
 
 class CellArena
@@ -187,6 +211,11 @@ public:
 
     uint32_t internText(std::string_view text) { return m_symbols->internText(text); }
     const std::string& getText(uint32_t id) const { return m_symbols->getText(id); }
+
+    void declareSlot(std::string_view type, std::string_view slot, SlotType kind, std::string_view target = "") { m_symbols->declare(type, slot, kind, target); }
+    std::vector<SlotDecl> declaredSlots(std::string_view type) const;
+    SlotType declaredType(std::string_view type, std::string_view slot) const { return m_symbols->declaredType(type, slot); }
+    CellId materializeSchema();
 
     CellId env() const { return m_env; }
     CellId activeScene() const;
@@ -298,12 +327,26 @@ private:
         std::vector<std::array<int8_t, 5>> slots;
     };
 
+    static constexpr size_t kPixelRefs   = 7;
+    static constexpr size_t kPixelColors = 4;
+
+    struct PixelRelations
+    {
+        CellId grid           = kNullCell;
+        uint64_t sceneVersion = 0;
+        int width             = 0;
+        std::vector<CellId> pixels;
+        std::vector<std::array<CellId, kPixelRefs>> refs;
+    };
+
     void initStandardSymbols();
     const CellRecord& record(CellId c) const;
     CellRecord& mutableRecord(CellId c);
     TypeBuckets& mutableTypeBuckets();
     int bridgeSlotIndex(SlotId s) const;
     void ensureBridgeCache(CellId gridCell) const;
+    void ensurePixelRelations(CellId gridCell) const;
+    Val pixelRelation(CellId pixel, SlotId s) const;
 
     std::shared_ptr<SymbolTable> m_symbols;
     std::vector<std::shared_ptr<Page>> m_pages;
@@ -320,6 +363,9 @@ private:
     bool m_journaling = false;
     std::vector<UndoEntry> m_journal;
     mutable std::shared_ptr<const BridgeCache> m_bridgeCache;
+    mutable std::shared_ptr<const PixelRelations> m_pixelRelations;
+    std::array<SlotId, kPixelRefs> m_sPixelRefs {};
+    std::array<SlotId, kPixelColors> m_sPixelColors {};
     TypeId m_tPixel          = kNullType;
     SlotId m_sColor          = kNullSlot;
     SlotId m_sIndex          = kNullSlot;
@@ -344,7 +390,18 @@ enum class ArithOp : uint8_t
     Add = 0,
     Sub,
     Mul,
-    Mod
+    Mod,
+    Div
+};
+
+enum class AggOp : uint8_t
+{
+    RankDesc = 0,
+    RankAsc,
+    CountEq,
+    Max,
+    Min,
+    Count
 };
 
 enum class CmpOp : uint8_t
@@ -377,7 +434,8 @@ enum class ExprKind : uint8_t
     Arith,
     NewCell,
     Unique,
-    UniqueValue
+    UniqueValue,
+    Aggregate
 };
 
 struct ExprNode
@@ -388,6 +446,7 @@ struct ExprNode
     CellId cellVal  = kNullCell;
     std::string name;
     ArithOp arith   = ArithOp::Add;
+    AggOp agg       = AggOp::RankDesc;
     ExprPtr lhs;
     ExprPtr rhs;
     QueryNode query;
@@ -403,6 +462,7 @@ struct ExprNode
     static ExprPtr newCell(std::string typeName);
     static ExprPtr uniqueValue(QueryNode query, std::string slot);
     static ExprPtr unique(std::string typeName, PredPtr where, QueryScope scope = QueryScope::ActiveScene, std::string scopeSlot = "");
+    static ExprPtr aggregate(AggOp op, QueryNode population, std::string slot, ExprPtr subject = nullptr);
 };
 
 enum class PredKind : uint8_t
@@ -563,6 +623,11 @@ struct ExecutionTrace
 };
 
 bool matchesCell(const CellArena& arena, const PredPtr& pred, const std::string& var, CellId id);
+Val evaluateExpr(const CellArena& arena, const ExprPtr& expr, const std::string& var, CellId id);
+std::string formatExpr(const ExprPtr& expr);
+std::string formatPred(const PredPtr& pred);
+double exprCostOf(const ExprPtr& expr);
+double predCostOf(const PredPtr& pred);
 bool executeProgram(CellArena& arena, const OpProgram& prog, int maxTicks = 20000, ExecutionTrace* trace = nullptr);
 
 double programCost(const OpProgram& prog);

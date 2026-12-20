@@ -792,8 +792,9 @@ CellI& Compiler::getFullyQualifiedName(Ast::Base& base)
         Ast::Enum& enum_           = static_cast<Ast::Enum&>(base[id.enum_]);
         scopeFullyQualifiedNamePtr = &getFullyQualifiedName(enum_);
     } else {
-        static List& emptyName     = *new List(w, std.Char);
-        scopeFullyQualifiedNamePtr = &emptyName;
+        if (!m_emptyName)
+            m_emptyName = new List(w, std.Char);
+        scopeFullyQualifiedNamePtr = m_emptyName;
         isEmptyName                = true;
     }
     CellI& scopeFullyQualifiedName = *scopeFullyQualifiedNamePtr;
@@ -1100,8 +1101,9 @@ Ast::Base& Compiler::resolveTemplatedType(CellI& ast)
 Ast::Base& Compiler::findEnumOrStructByAstStructName(Ast::Scope& scope, CellI& astStructName)
 {
     auto& name = astStructName[id.name];
-    static List emptyList(w, std.Cell, "empty list");
-    CellI* scopeListPtr = astStructName.has(id.scopes) ? &astStructName[id.scopes] : &emptyList;
+    if (!m_emptyList)
+        m_emptyList = new List(w, std.Cell, "empty list");
+    CellI* scopeListPtr = astStructName.has(id.scopes) ? &astStructName[id.scopes] : m_emptyList;
     auto& scopes        = *scopeListPtr;
 
     if (Ast::Base* astStructBase = findStructBaseByNameInScopes(scope, scopes, name)) {

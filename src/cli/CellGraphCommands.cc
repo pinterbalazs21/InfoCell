@@ -1,6 +1,7 @@
 #include "CellGraphCommands.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -13,12 +14,14 @@
 #include <nlohmann/json.hpp>
 
 #include "cells/CellArena.h"
+#include "cells/CellGraphRecovery.h"
 #include "cells/CellGraphSolver.h"
 
 namespace infocell::cli {
 
 void addCellGraphCommands(CLI::App& app)
 {
+    static const cells::graph::SynthConfig defaults;
     static std::string inspectTaskPath;
     static std::string inspectString;
     static std::string replayProgramPath;
@@ -29,6 +32,13 @@ void addCellGraphCommands(CLI::App& app)
     static std::vector<std::string> taskIds;
     static std::string armStr = "D";
     static int stateBudget    = 64;
+    static int slack          = 0;
+    static int beam           = defaults.beam;
+    static bool ungated       = false;
+    static bool auditFolds    = false;
+    static int recovery       = 0;
+    static uint32_t seed      = 1;
+    static std::string recoverySplit = "dev";
 
     auto* cmd = app.add_subcommand("cellgraph", "Inspect CellArena perceptual scene graphs, replay OpCell ASTs, or run 4-arm SET/GET/NEW synthesis");
     cmd->add_option("--inspect", inspectTaskPath, "ARC task JSON file to inspect in CellArena")->check(CLI::ExistingFile);
@@ -41,9 +51,64 @@ void addCellGraphCommands(CLI::App& app)
     cmd->add_option("-i,--ids", taskIds, "Optional subset of task IDs for --solve");
     cmd->add_option("--arm", armStr, "Experimental synthesis arm: A (grid), B (input), C (forward), D (demand)");
     cmd->add_option("--budget", stateBudget, "Search state budget per task (identical across arms)");
+    cmd->add_option("--beam", beam, "States kept per search round");
+    cmd->add_option("--slack", slack, "Non-monotonic steps allowed per search path");
+    cmd->add_flag("--audit-folds", auditFolds, "Report every fold program and whether it predicts the held-out demo");
+    cmd->add_flag("--ungated", ungated, "Report programs that fit every demo without the leave-one-out gate");
+    cmd->add_option("--recovery", recovery, "Generated program-recovery tasks per family");
+    cmd->add_option("--seed", seed, "Seed for --recovery");
+    cmd->add_option("--split", recoverySplit, "Recovery families: dev or validation");
 
     cmd->callback([]() {
         using namespace infocell::cells::graph;
+
+        if (recovery > 0) {
+            auto armOpt = parseSynthArm(armStr);
+            if (!armOpt)
+                throw "Invalid --arm value (expected A, B, C, or D)";
+            SynthConfig cfg;
+            cfg.arm       = *armOpt;
+            cfg.maxStates = stateBudget;
+            cfg.slack      = slack;
+            cfg.beam       = beam;
+            cfg.verifyLopo = !ungated;
+            std::map<std::string, std::array<int, 3>> byFamily;
+            for (auto& task : generateRecoveryTasks(recovery, seed, recoverySplit == "validation")) {
+                auto t0    = std::chrono::steady_clock::now();
+                auto cands = synthesizePrograms(task.train, cfg);
+                std::vector<GridData> distinct;
+                std::string verdict = cands.empty() ? "none" : "wrong";
+                for (auto& c : cands) {
+                    auto pred = replayGridProgramJson(programToJson(c.program), task.testIn);
+                    if (!pred || std::find(distinct.begin(), distinct.end(), *pred) != distinct.end())
+                        continue;
+                    distinct.push_back(*pred);
+                    if (*pred == task.testOut) {
+                        verdict = "correct";
+                        break;
+                    }
+                    if (distinct.size() >= 2)
+                        break;
+                }
+                auto& counts = byFamily[task.family];
+                ++counts[verdict == "correct" ? 0 : verdict == "wrong" ? 1 : 2];
+                nlohmann::json rec { { "family", task.family }, { "arm", synthArmName(cfg.arm) }, { "test", verdict }, { "truth", task.truth },
+                                     { "program", cands.empty() ? "" : cands.front().dsl },
+                                     { "ms", std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count() } };
+                std::cout << rec.dump() << std::endl;
+            }
+            nlohmann::json summary { { "split", recoverySplit }, { "arm", synthArmName(cfg.arm) }, { "seed", seed } };
+            int correct = 0, total = 0;
+            for (auto& [family, c] : byFamily) {
+                summary["families"][family] = { { "correct", c[0] }, { "wrong", c[1] }, { "none", c[2] } };
+                correct += c[0];
+                total += c[0] + c[1] + c[2];
+            }
+            summary["correct"] = correct;
+            summary["total"]   = total;
+            std::cout << summary.dump() << std::endl;
+            return;
+        }
 
         if (solveMode && !dataFolder.empty()) {
             auto armOpt = parseSynthArm(armStr);
@@ -54,7 +119,10 @@ void addCellGraphCommands(CLI::App& app)
             cfg.arm        = *armOpt;
             cfg.matchedMaps = matchedMaps;
             cfg.maxStates  = stateBudget;
-            cfg.verifyLopo = true;
+            cfg.slack      = slack;
+            cfg.verifyLopo = !ungated;
+            cfg.auditFolds = auditFolds;
+            cfg.beam       = beam;
 
             std::vector<std::filesystem::path> files;
             for (const auto& entry : std::filesystem::directory_iterator(dataFolder)) {
@@ -83,6 +151,13 @@ void addCellGraphCommands(CLI::App& app)
 
                     SynthTelemetry tel;
                     auto cands = synthesizePrograms(train, cfg, &tel);
+                    if (auditFolds) {
+                        auto rows = nlohmann::json::array();
+                        for (auto& fit : tel.foldFits)
+                            rows.push_back({ { "fold", fit.fold }, { "cost", fit.cost }, { "hit", fit.hit }, { "program", programToJson(fit.program) } });
+                        rec["demos"]     = train.size();
+                        rec["fold_fits"] = std::move(rows);
+                    }
 
                     struct DistinctPred
                     {
@@ -121,6 +196,7 @@ void addCellGraphCommands(CLI::App& app)
                     rec["lopo_top1"]            = tel.lopoTop1;
                     rec["lopo_pass2"]           = tel.lopoPass2;
                     rec["lopo_coverage"]        = tel.lopoCoverage;
+                    rec["lopo_silent"]          = tel.lopoSilent;
                     rec["budget_exhausted"]     = tel.exhausted;
                     rec["depth"]                = tel.deepestRound;
                     rec["page_detaches"]        = tel.pageDetaches;
@@ -130,6 +206,14 @@ void addCellGraphCommands(CLI::App& app)
                     rec["hash_us"]              = tel.hashUs;
                     rec["replay_us"]            = tel.replayUs;
                     rec["correct_rank"]         = 0;
+                    rec["projected_islands"]    = tel.projectedIslands;
+                    rec["slack_steps"]          = tel.slackSteps;
+                    rec["terms_indexed"]        = tel.induction.termsIndexed;
+                    rec["obligations"]          = tel.induction.obligations;
+                    rec["obligations_solved"]   = tel.induction.solved;
+                    rec["toolfinder_calls"]     = tel.induction.toolFinderCalls;
+                    rec["toolfinder_hits"]      = tel.induction.toolFinderHits;
+                    rec["residuals"]            = tel.induction.residuals;
 
                     totals["candidates_generated"] += tel.candidatesGenerated;
                     totals["states_expanded"] += tel.statesExpanded;

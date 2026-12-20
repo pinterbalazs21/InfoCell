@@ -122,6 +122,30 @@ const std::string& SymbolTable::getText(uint32_t id) const
     return id < textPool.size() ? textPool[id] : kEmpty;
 }
 
+void SymbolTable::declare(std::string_view type, std::string_view slot, SlotType kind, std::string_view target)
+{
+    auto& decls = declarations[internType(type)];
+    internSlot(slot);
+    for (auto& d : decls)
+        if (d.slot == slot) {
+            d.type   = kind;
+            d.target = target;
+            return;
+        }
+    decls.push_back({ std::string(slot), kind, std::string(target) });
+}
+
+SlotType SymbolTable::declaredType(std::string_view type, std::string_view slot) const
+{
+    auto it = declarations.find(findType(type));
+    if (it == declarations.end())
+        return SlotType::Unknown;
+    for (auto& d : it->second)
+        if (d.slot == slot)
+            return d.type;
+    return SlotType::Unknown;
+}
+
 CellArena::CellArena()
     : m_symbols(std::make_shared<SymbolTable>())
     , m_byType(std::make_shared<TypeBuckets>())
@@ -152,6 +176,36 @@ void CellArena::initStandardSymbols()
     for (std::string_view s : { "scene", "input", "sceneOwner", "out", "reg0", "reg1", "map0", "x", "y", "color", "width", "height", "bg", "area", "colors", "left", "top", "right", "bottom", "pixels", "objects", "holes", "panels", "pairs", "islands", "inside", "owner", "owners", "container", "panel", "localX", "localY", "from", "to", "dx", "dy", "entries", "key", "value", "symbols", "length", "ch", "index", "next", "prev", "isHollowFrame", "fgArea", "isLargest", "kind", "nameSym", "strArgSym", "intVal", "boolVal", "cellVal", "arith", "cmp", "maxSteps", "edge", "orderKind", "orderSlotSym", "query", "queryScope", "scopeSlotSym", "typeSym", "where", "lhs", "rhs", "extra", "p1", "p2", "e1", "e2", "e3", "e4", "cond", "body", "alt", "steps", "root", "parseMode", "forcedBg", "overlap", "bridgeColor", "rowBridge", "columnBridge", "diagonalBridge", "antiDiagonalBridge" }) {
         internSlot(s);
     }
+    using T = SlotType;
+    for (auto [type, slot, kind, target] : std::initializer_list<std::tuple<const char*, const char*, SlotType, const char*>> {
+             { "Grid", "width", T::Int, "" }, { "Grid", "height", T::Int, "" }, { "Grid", "bg", T::Color, "" },
+             { "Grid", "mostFgColor", T::Color, "" }, { "Grid", "leastFgColor", T::Color, "" },
+             { "Grid", "objectCount", T::Int, "" }, { "Grid", "holeCount", T::Int, "" }, { "Grid", "panelCount", T::Int, "" }, { "Grid", "pairCount", T::Int, "" },
+             { "Grid", "objects", T::Set, "Object" }, { "Grid", "holes", T::Set, "Hole" }, { "Grid", "panels", T::Set, "Panel" }, { "Grid", "pairs", T::Set, "Pair" },
+             { "Grid", "pixels", T::Hidden, "Pixel" }, { "Grid", "parseMode", T::Hidden, "" }, { "Grid", "forcedBg", T::Hidden, "" },
+             { "Object", "color", T::Color, "" }, { "Object", "colors", T::Int, "" }, { "Object", "area", T::Int, "" },
+             { "Object", "left", T::Coord, "" }, { "Object", "top", T::Coord, "" }, { "Object", "right", T::Coord, "" }, { "Object", "bottom", T::Coord, "" },
+             { "Object", "width", T::Int, "" }, { "Object", "height", T::Int, "" }, { "Object", "holeCount", T::Int, "" },
+             { "Object", "isHollowFrame", T::Bool, "" }, { "Object", "isRect", T::Bool, "" }, { "Object", "isLine", T::Bool, "" }, { "Object", "touchesBorder", T::Bool, "" },
+             { "Object", "shapeHash", T::Nominal, "" }, { "Object", "d8ShapeHash", T::Nominal, "" },
+             { "Object", "twin", T::Ref, "Object" }, { "Object", "inBbox", T::Ref, "Object" }, { "Object", "inside", T::Ref, "Hole" },
+             { "Object", "holes", T::Set, "Hole" }, { "Object", "pixels", T::Hidden, "Pixel" },
+             { "Hole", "area", T::Int, "" }, { "Hole", "left", T::Coord, "" }, { "Hole", "top", T::Coord, "" }, { "Hole", "right", T::Coord, "" }, { "Hole", "bottom", T::Coord, "" },
+             { "Hole", "width", T::Int, "" }, { "Hole", "height", T::Int, "" }, { "Hole", "islandCount", T::Int, "" },
+             { "Hole", "container", T::Ref, "Object" }, { "Hole", "islands", T::Set, "Object" }, { "Hole", "pixels", T::Hidden, "Pixel" },
+             { "Panel", "left", T::Coord, "" }, { "Panel", "top", T::Coord, "" }, { "Panel", "right", T::Coord, "" }, { "Panel", "bottom", T::Coord, "" },
+             { "Panel", "width", T::Int, "" }, { "Panel", "height", T::Int, "" }, { "Panel", "area", T::Int, "" }, { "Panel", "fgArea", T::Int, "" },
+             { "Panel", "distinctColors", T::Int, "" }, { "Panel", "uniqueColor", T::Color, "" }, { "Panel", "colorMask", T::Nominal, "" }, { "Panel", "pixels", T::Hidden, "Pixel" },
+             { "Pair", "from", T::Color, "" }, { "Pair", "to", T::Color, "" }, { "Pair", "dx", T::Int, "" }, { "Pair", "dy", T::Int, "" }, { "Pair", "pixels", T::Hidden, "Pixel" },
+             { "Pixel", "x", T::Hidden, "" }, { "Pixel", "y", T::Hidden, "" }, { "Pixel", "color", T::Color, "" }, { "Pixel", "owner", T::Ref, "Object" }, { "Pixel", "panel", T::Ref, "Panel" },
+             { "Pixel", "localX", T::Coord, "" }, { "Pixel", "localY", T::Coord, "" }, { "Pixel", "index", T::Hidden, "" },
+             { "Pixel", "bridgeColor", T::Color, "" }, { "Pixel", "rowBridge", T::Color, "" }, { "Pixel", "columnBridge", T::Color, "" },
+             { "Pixel", "diagonalBridge", T::Color, "" }, { "Pixel", "antiDiagonalBridge", T::Color, "" },
+             { "Pixel", "seenLeft", T::Ref, "Object" }, { "Pixel", "seenRight", T::Ref, "Object" }, { "Pixel", "seenUp", T::Ref, "Object" }, { "Pixel", "seenDown", T::Ref, "Object" },
+             { "Pixel", "touching", T::Ref, "Object" }, { "Pixel", "boxOf", T::Ref, "Object" }, { "Pixel", "hole", T::Ref, "Hole" },
+             { "Pixel", "mirrorXColor", T::Color, "" }, { "Pixel", "mirrorYColor", T::Color, "" }, { "Pixel", "halfTurnColor", T::Color, "" }, { "Pixel", "transposeColor", T::Color, "" } })
+        if (m_symbols->declaredType(type, slot) == SlotType::Unknown)
+            m_symbols->declare(type, slot, kind, target);
     m_tPixel          = findType("Pixel");
     m_sColor          = findSlot("color");
     m_sIndex          = findSlot("index");
@@ -161,6 +215,8 @@ void CellArena::initStandardSymbols()
     m_sColBridge      = findSlot("columnBridge");
     m_sDiagBridge     = findSlot("diagonalBridge");
     m_sAntiDiagBridge = findSlot("antiDiagonalBridge");
+    m_sPixelRefs      = { internSlot("seenLeft"), internSlot("seenRight"), internSlot("seenUp"), internSlot("seenDown"), internSlot("touching"), internSlot("boxOf"), internSlot("hole") };
+    m_sPixelColors    = { internSlot("mirrorXColor"), internSlot("mirrorYColor"), internSlot("halfTurnColor"), internSlot("transposeColor") };
     if (m_byType->size() < m_symbols->typeNames.size()) {
         m_byType->resize(m_symbols->typeNames.size());
     }
@@ -269,6 +325,41 @@ void CellArena::clearJournal()
     m_journaling = false;
 }
 
+std::vector<SlotDecl> CellArena::declaredSlots(std::string_view type) const
+{
+    auto it = m_symbols->declarations.find(findType(type));
+    return it == m_symbols->declarations.end() ? std::vector<SlotDecl> {} : it->second;
+}
+
+CellId CellArena::materializeSchema()
+{
+    static const char* kNames[] = { "Unknown", "Int", "Bool", "Color", "Nominal", "Ref", "Set", "Hidden", "Coord" };
+    CellId schema = create("Schema");
+    std::vector<std::pair<std::string, TypeId>> types;
+    for (auto& [t, _] : m_symbols->declarations)
+        types.emplace_back(typeName(t), t);
+    std::sort(types.begin(), types.end());
+    std::vector<CellId> typeCells;
+    for (auto& [name, t] : types) {
+        CellId tc = create("TypeDef");
+        set(tc, "nameSym", Val::makeInt(internText(name)));
+        std::vector<CellId> slotCells;
+        for (auto& d : m_symbols->declarations.at(t)) {
+            CellId sc = create("SlotDef");
+            set(sc, "nameSym", Val::makeInt(internText(d.slot)));
+            set(sc, "valueType", Val::makeInt(internText(kNames[static_cast<int>(d.type)])));
+            if (!d.target.empty())
+                set(sc, "targetSym", Val::makeInt(internText(d.target)));
+            set(sc, "owner", Val::makeRef(tc));
+            slotCells.push_back(sc);
+        }
+        set(tc, "slots", Val::makeSet(std::move(slotCells)));
+        typeCells.push_back(tc);
+    }
+    set(schema, "types", Val::makeSet(std::move(typeCells)));
+    return schema;
+}
+
 size_t CellArena::liveCount() const
 {
     size_t n = 0;
@@ -370,6 +461,94 @@ void CellArena::ensureBridgeCache(CellId gridCell) const
     m_bridgeCache = std::move(cache);
 }
 
+void CellArena::ensurePixelRelations(CellId gridCell) const
+{
+    if (m_pixelRelations && m_pixelRelations->grid == gridCell && m_pixelRelations->sceneVersion == m_sceneVersion)
+        return;
+    auto rel          = std::make_shared<PixelRelations>();
+    rel->grid         = gridCell;
+    rel->sceneVersion = m_sceneVersion;
+    rel->width        = static_cast<int>(get(gridCell, "width").asInt(0));
+    rel->pixels       = get(gridCell, "pixels").items;
+    rel->refs.assign(rel->pixels.size(), {});
+    int w = rel->width, h = w ? static_cast<int>(rel->pixels.size()) / w : 0;
+    SlotId ownerSlot = findSlot("owner");
+    std::vector<CellId> owner(rel->pixels.size(), kNullCell);
+    for (size_t i = 0; i < rel->pixels.size(); ++i)
+        owner[i] = get(rel->pixels[i], ownerSlot).asRef();
+    constexpr int dx[] = { -1, 1, 0, 0 }, dy[] = { 0, 0, -1, 1 };
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            auto& refs = rel->refs[static_cast<size_t>(y * w + x)];
+            CellId own = owner[static_cast<size_t>(y * w + x)];
+            bool one   = true;
+            for (int d = 0; d < 4; ++d)
+                for (int u = x + dx[d], v = y + dy[d]; u >= 0 && v >= 0 && u < w && v < h; u += dx[d], v += dy[d]) {
+                    CellId other = owner[static_cast<size_t>(v * w + u)];
+                    if (other == kNullCell || other == own)
+                        continue;
+                    refs[static_cast<size_t>(d)] = other;
+                    if (std::abs(u - x) + std::abs(v - y) == 1) {
+                        one     = one && (refs[4] == kNullCell || refs[4] == other);
+                        refs[4] = other;
+                    }
+                    break;
+                }
+            if (!one)
+                refs[4] = kNullCell;
+        }
+    std::vector<int64_t> boxArea(rel->pixels.size(), INT64_MAX);
+    for (CellId o : inScene(gridCell, "Object")) {
+        int64_t l = get(o, "left").asInt(), t = get(o, "top").asInt(), r = get(o, "right").asInt(), b = get(o, "bottom").asInt();
+        int64_t area = (r - l + 1) * (b - t + 1);
+        for (int64_t y = std::max<int64_t>(t, 0); y <= b && y < h; ++y)
+            for (int64_t x = std::max<int64_t>(l, 0); x <= r && x < w; ++x) {
+                auto i = static_cast<size_t>(y * w + x);
+                if (owner[i] == o || area > boxArea[i])
+                    continue;
+                rel->refs[i][5] = area == boxArea[i] ? kNullCell : o;
+                boxArea[i]      = area;
+            }
+    }
+    for (CellId hole : inScene(gridCell, "Hole"))
+        for (CellId px : get(hole, "pixels").items)
+            if (auto i = get(px, m_sIndex).asInt(-1); i >= 0 && static_cast<size_t>(i) < rel->refs.size())
+                rel->refs[static_cast<size_t>(i)][6] = hole;
+    m_pixelRelations = std::move(rel);
+}
+
+Val CellArena::pixelRelation(CellId c, SlotId s) const
+{
+    auto ref   = std::find(m_sPixelRefs.begin(), m_sPixelRefs.end(), s);
+    auto color = std::find(m_sPixelColors.begin(), m_sPixelColors.end(), s);
+    if (ref == m_sPixelRefs.end() && color == m_sPixelColors.end())
+        return Val::empty();
+    CellId grid = get(c, m_sSceneOwner).asRef();
+    auto index  = get(c, m_sIndex).asInt(-1);
+    if (grid == kNullCell || index < 0)
+        return Val::empty();
+    ensurePixelRelations(grid);
+    auto& rel = *m_pixelRelations;
+    if (static_cast<size_t>(index) >= rel.refs.size())
+        return Val::empty();
+    if (ref != m_sPixelRefs.end()) {
+        CellId target = rel.refs[static_cast<size_t>(index)][static_cast<size_t>(ref - m_sPixelRefs.begin())];
+        return target == kNullCell ? Val::empty() : Val::makeRef(target);
+    }
+    int w = rel.width, h = static_cast<int>(rel.pixels.size()) / w;
+    int x = static_cast<int>(index) % w, y = static_cast<int>(index) / w;
+    switch (color - m_sPixelColors.begin()) {
+    case 0: x = w - 1 - x; break;
+    case 1: y = h - 1 - y; break;
+    case 2: x = w - 1 - x, y = h - 1 - y; break;
+    default:
+        if (w != h)
+            return Val::empty();
+        std::swap(x, y);
+    }
+    return get(rel.pixels[static_cast<size_t>(y * w + x)], m_sColor);
+}
+
 bool CellArena::has(CellId c, SlotId s) const
 {
     if (!alive(c) || s == kNullSlot) return false;
@@ -387,6 +566,8 @@ bool CellArena::has(CellId c, SlotId s) const
             }
         }
     }
+    if (record(c).type == m_tPixel)
+        return !pixelRelation(c, s).isEmpty();
     return false;
 }
 
@@ -413,6 +594,8 @@ Val CellArena::get(CellId c, SlotId s) const
             }
         }
     }
+    if (record(c).type == m_tPixel)
+        return pixelRelation(c, s);
     return Val::empty();
 }
 
@@ -1020,14 +1203,12 @@ void CellArena::enrichGridPercepts(CellId gridCell, ParseMode mode)
         auto ySpans = spans(h, sepRows);
         auto xSpans = spans(w, sepCols);
         if (ySpans.size() * xSpans.size() >= 2) {
-            int64_t maxArea = -1;
             for (auto [y0, y1] : ySpans) {
                 for (auto [x0, x1] : xSpans) {
                     CellId pan = create("Panel");
                     set(pan, sOwn, Val::makeRef(gridCell));
                     int pw       = x1 - x0 + 1, ph = y1 - y0 + 1;
                     int64_t area = static_cast<int64_t>(pw) * ph;
-                    maxArea      = std::max(maxArea, area);
                     int fgCnt    = 0;
                     std::vector<CellId> pPxs;
                     pPxs.reserve(static_cast<size_t>(area));
@@ -1053,61 +1234,20 @@ void CellArena::enrichGridPercepts(CellId gridCell, ParseMode mode)
                     panelCells.push_back(pan);
                 }
             }
-            int maxCount = 0;
-            int minCount = 0;
-            int64_t minArea = INT64_MAX;
             for (CellId pan : panelCells) {
-                minArea = std::min(minArea, get(pan, "area").asInt());
-            }
-            for (CellId pan : panelCells) {
-                int64_t a = get(pan, "area").asInt();
-                if (a == maxArea) ++maxCount;
-                if (a == minArea) ++minCount;
-            }
-            int64_t maxFg = -1, minPosFg = INT64_MAX;
-            std::map<int64_t, int> fgFreq;
-            std::map<int, int> maskFreq;
-            std::vector<int> panMasks(panelCells.size(), 0);
-            for (size_t pi = 0; pi < panelCells.size(); ++pi) {
-                CellId pan = panelCells[pi];
-                int64_t fg = get(pan, "fgArea").asInt();
-                maxFg      = std::max(maxFg, fg);
-                if (fg > 0) minPosFg = std::min(minPosFg, fg);
-                ++fgFreq[fg];
-                int mask = 0;
-                Val pxs  = get(pan, "pixels");
-                for (CellId px : pxs.items) {
+                int mask = 0, dCols = 0, singleC = -1;
+                for (CellId px : get(pan, "pixels").items) {
                     int c = static_cast<int>(get(px, "color").asInt());
                     if (c != bg && c >= 0 && c < 10) mask |= (1 << c);
                 }
-                panMasks[pi] = mask;
-                ++maskFreq[mask];
-                int dCols = 0, singleC = -1;
-                for (int c = 0; c < 10; ++c) {
+                for (int c = 0; c < 10; ++c)
                     if (mask & (1 << c)) {
                         ++dCols;
                         singleC = c;
                     }
-                }
+                set(pan, "colorMask", Val::makeInt(mask));
                 set(pan, "distinctColors", Val::makeInt(dCols));
                 if (dCols == 1) set(pan, "uniqueColor", Val::makeInt(singleC));
-            }
-            int maxFgCnt = 0, minFgCnt = 0;
-            for (CellId pan : panelCells) {
-                int64_t fg = get(pan, "fgArea").asInt();
-                if (fg == maxFg && maxFg > 0) ++maxFgCnt;
-                if (fg == minPosFg && minPosFg < INT64_MAX) ++minFgCnt;
-            }
-            for (size_t pi = 0; pi < panelCells.size(); ++pi) {
-                CellId pan = panelCells[pi];
-                int64_t a  = get(pan, "area").asInt();
-                int64_t fg = get(pan, "fgArea").asInt();
-                set(pan, "isLargest", Val::makeBool(maxCount == 1 && a == maxArea));
-                set(pan, "isSmallest", Val::makeBool(minCount == 1 && a == minArea));
-                set(pan, "hasMostFg", Val::makeBool(maxFgCnt == 1 && fg == maxFg && maxFg > 0));
-                set(pan, "hasLeastFg", Val::makeBool(minFgCnt == 1 && fg == minPosFg));
-                set(pan, "hasUniqueFgCount", Val::makeBool(fgFreq[fg] == 1));
-                set(pan, "hasUniqueColorSet", Val::makeBool(panMasks[pi] != 0 && maskFreq[panMasks[pi]] == 1));
             }
         }
     }
@@ -1154,22 +1294,6 @@ void CellArena::enrichGridPercepts(CellId gridCell, ParseMode mode)
     set(gridCell, "pairCount", Val::makeInt(static_cast<int64_t>(livePairs.size())));
 
     if (!liveObjs.empty()) {
-        std::map<int64_t, int64_t> largestByColor;
-        int64_t minA = INT64_MAX, maxA = -1;
-        for (CellId o : liveObjs) {
-            int64_t a = get(o, "area").asInt();
-            auto& largest = largestByColor[get(o, "color").asInt()];
-            largest       = std::max(largest, a);
-            minA      = std::min(minA, a);
-            maxA      = std::max(maxA, a);
-        }
-        int minACnt = 0, maxACnt = 0;
-        for (CellId o : liveObjs) {
-            int64_t a = get(o, "area").asInt();
-            if (a == minA) ++minACnt;
-            if (a == maxA) ++maxACnt;
-        }
-
         auto computeD8Hashes = [&](CellId o) -> std::pair<int64_t, int64_t> {
             Val pxs = get(o, "pixels");
             std::vector<std::pair<int, int>> pts;
@@ -1225,20 +1349,13 @@ void CellArena::enrichGridPercepts(CellId gridCell, ParseMode mode)
             int64_t t   = get(o, "top").asInt();
             int64_t r   = get(o, "right").asInt();
             int64_t b   = get(o, "bottom").asInt();
-            int64_t col = get(o, "color").asInt();
             Val hs      = get(o, "holes");
             int64_t hc  = hs.kind == ValKind::Set ? static_cast<int64_t>(hs.items.size()) : 0;
 
-            set(o, "hasLargerSameColor", Val::makeBool(largestByColor[col] > a));
             set(o, "holeCount", Val::makeInt(hc));
-            set(o, "isSquare", Val::makeBool(bw == bh));
             set(o, "isRect", Val::makeBool(a == bw * bh));
             set(o, "isLine", Val::makeBool(a == bw * bh && (bw == 1 || bh == 1)));
             set(o, "touchesBorder", Val::makeBool(l == 0 || t == 0 || r == w - 1 || b == h - 1));
-            set(o, "isSmallest", Val::makeBool(minACnt == 1 && a == minA));
-            set(o, "isLargest", Val::makeBool(maxACnt == 1 && a == maxA));
-            set(o, "isRarestColor", Val::makeBool(uniqLeast >= 0 && col == uniqLeast));
-            set(o, "isMostCommonColor", Val::makeBool(uniqMost >= 0 && col == uniqMost));
 
             auto [sh, dh] = computeD8Hashes(o);
             d8Hashes[i]   = dh;
@@ -1247,20 +1364,21 @@ void CellArena::enrichGridPercepts(CellId gridCell, ParseMode mode)
         }
 
         for (size_t i = 0; i < liveObjs.size(); ++i) {
-            bool anyTwin = false;
-            int twinCol  = -1;
+            CellId twin   = kNullCell;
+            int twinCol   = -1;
             int64_t myCol = get(liveObjs[i], "color").asInt();
             for (size_t j = 0; j < liveObjs.size(); ++j) {
                 if (i == j || d8Hashes[j] != d8Hashes[i]) continue;
-                anyTwin     = true;
-                int64_t oc  = get(liveObjs[j], "color").asInt();
-                if (oc != myCol) {
-                    if (twinCol == -1) twinCol = static_cast<int>(oc);
-                    else if (twinCol != static_cast<int>(oc)) twinCol = -2;
+                int64_t oc = get(liveObjs[j], "color").asInt();
+                if (oc == myCol) continue;
+                if (twinCol == -1) {
+                    twinCol = static_cast<int>(oc);
+                    twin    = liveObjs[j];
+                } else if (twinCol != static_cast<int>(oc)) {
+                    twinCol = -2;
                 }
             }
-            set(liveObjs[i], "hasTwin", Val::makeBool(anyTwin));
-            if (twinCol >= 0) set(liveObjs[i], "twinColor", Val::makeInt(twinCol));
+            if (twinCol >= 0) set(liveObjs[i], "twin", Val::makeRef(twin));
 
             int64_t il = get(liveObjs[i], "left").asInt();
             int64_t it = get(liveObjs[i], "top").asInt();
@@ -1282,30 +1400,9 @@ void CellArena::enrichGridPercepts(CellId gridCell, ParseMode mode)
         }
     }
 
-    if (!liveHoles.empty()) {
-        int64_t minA = INT64_MAX, maxA = -1;
-        for (CellId hc : liveHoles) {
-            int64_t a = get(hc, "area").asInt();
-            minA      = std::min(minA, a);
-            maxA      = std::max(maxA, a);
-        }
-        int minCnt = 0, maxCnt = 0;
-        for (CellId hc : liveHoles) {
-            int64_t a = get(hc, "area").asInt();
-            if (a == minA) ++minCnt;
-            if (a == maxA) ++maxCnt;
-        }
-        for (CellId hc : liveHoles) {
-            int64_t a   = get(hc, "area").asInt();
-            int64_t bw  = get(hc, "width").asInt();
-            int64_t bh  = get(hc, "height").asInt();
-            Val isl     = get(hc, "islands");
-            int64_t ic  = isl.kind == ValKind::Set ? static_cast<int64_t>(isl.items.size()) : 0;
-            set(hc, "isSmallest", Val::makeBool(minCnt == 1 && a == minA));
-            set(hc, "isLargest", Val::makeBool(maxCnt == 1 && a == maxA));
-            set(hc, "isSquare", Val::makeBool(bw == bh));
-            set(hc, "islandCount", Val::makeInt(ic));
-        }
+    for (CellId hc : liveHoles) {
+        Val isl = get(hc, "islands");
+        set(hc, "islandCount", Val::makeInt(isl.kind == ValKind::Set ? static_cast<int64_t>(isl.items.size()) : 0));
     }
 }
 
@@ -1610,6 +1707,17 @@ ExprPtr ExprNode::uniqueValue(QueryNode query, std::string slot)
     return e;
 }
 
+ExprPtr ExprNode::aggregate(AggOp op, QueryNode population, std::string slot, ExprPtr subject)
+{
+    auto n   = std::make_shared<ExprNode>();
+    n->kind  = ExprKind::Aggregate;
+    n->agg   = op;
+    n->query = std::move(population);
+    n->name  = std::move(slot);
+    n->lhs   = std::move(subject);
+    return n;
+}
+
 ExprPtr ExprNode::unique(std::string typeName, PredPtr where, QueryScope scope, std::string scopeSlot)
 {
     auto n   = std::make_shared<ExprNode>();
@@ -1891,8 +1999,52 @@ Val evalExpr(CellArena& arena, const ExprPtr& e, const BindMap& vars)
         case ArithOp::Sub: return Val::makeInt(x - y);
         case ArithOp::Mul: return Val::makeInt(x * y);
         case ArithOp::Mod: return y == 0 ? Val::empty() : Val::makeInt(((x % y) + std::abs(y)) % std::abs(y));
+        case ArithOp::Div: return y == 0 || x % y ? Val::empty() : Val::makeInt(x / y);
         }
         return Val::empty();
+    }
+    case ExprKind::Aggregate: {
+        std::vector<int64_t> values;
+        Val subject;
+        std::vector<CellId> population;
+        bool ranked = e->agg == AggOp::RankDesc || e->agg == AggOp::RankAsc || e->agg == AggOp::CountEq;
+        if (ranked) {
+            subject = evalExpr(arena, e->lhs, vars);
+            if (subject.kind != ValKind::Ref)
+                return Val::empty();
+        }
+        CellId owner = ranked && e->query.scope == QueryScope::ActiveScene ? arena.get(subject.asRef(), "sceneOwner").asRef() : kNullCell;
+        population   = owner ? arena.inScene(owner, e->query.typeName) : arena.queryScoped(e->query.scope, e->query.typeName, e->query.scopeSlot);
+        for (CellId c : population) {
+            if (e->query.where) {
+                BindMap sub = vars;
+                sub["$"]    = Val::makeRef(c);
+                if (!evalPred(arena, e->query.where, sub))
+                    continue;
+            }
+            if (e->name.empty()) {
+                values.push_back(0);
+                continue;
+            }
+            Val v = arena.get(c, e->name);
+            if (v.kind == ValKind::Int || v.kind == ValKind::Bool)
+                values.push_back(v.num);
+        }
+        if (e->agg == AggOp::Count)
+            return Val::makeInt(static_cast<int64_t>(values.size()));
+        if (values.empty())
+            return Val::empty();
+        if (e->agg == AggOp::Max)
+            return Val::makeInt(*std::max_element(values.begin(), values.end()));
+        if (e->agg == AggOp::Min)
+            return Val::makeInt(*std::min_element(values.begin(), values.end()));
+        Val own = arena.get(subject.asRef(), e->name);
+        if (own.kind != ValKind::Int && own.kind != ValKind::Bool)
+            return Val::empty();
+        int64_t s = own.num, n = 0;
+        for (int64_t v : values)
+            n += e->agg == AggOp::RankDesc ? v > s : e->agg == AggOp::RankAsc ? v < s : v == s;
+        return Val::makeInt(n);
     }
     case ExprKind::NewCell:
         return Val::makeRef(arena.create(e->name));
@@ -2667,7 +2819,8 @@ CellId materializeExpr(CellArena& arena, const ExprPtr& e)
     arena.set(c, "arith", Val::makeInt(static_cast<int64_t>(e->arith)));
     if (e->lhs) arena.set(c, "lhs", Val::makeRef(materializeExpr(arena, e->lhs)));
     if (e->rhs) arena.set(c, "rhs", Val::makeRef(materializeExpr(arena, e->rhs)));
-    if (e->kind == ExprKind::Unique || e->kind == ExprKind::UniqueValue) {
+    arena.set(c, "agg", Val::makeInt(static_cast<int64_t>(e->agg)));
+    if (e->kind == ExprKind::Unique || e->kind == ExprKind::UniqueValue || e->kind == ExprKind::Aggregate) {
         arena.set(c, "query", Val::makeRef(materializeQuery(arena, e->query)));
     }
     return c;
@@ -2738,9 +2891,10 @@ ExprPtr reconstructExpr(const CellArena& arena, CellId c)
     n->cellVal = static_cast<CellId>(arena.get(c, "cellVal").asInt());
     n->name    = arena.getText(static_cast<uint32_t>(arena.get(c, "nameSym").asInt()));
     n->arith   = static_cast<ArithOp>(arena.get(c, "arith").asInt());
+    n->agg     = static_cast<AggOp>(arena.get(c, "agg").asInt());
     if (arena.has(c, "lhs")) n->lhs = reconstructExpr(arena, arena.get(c, "lhs").asRef());
     if (arena.has(c, "rhs")) n->rhs = reconstructExpr(arena, arena.get(c, "rhs").asRef());
-    if ((n->kind == ExprKind::Unique || n->kind == ExprKind::UniqueValue) && arena.has(c, "query")) {
+    if ((n->kind == ExprKind::Unique || n->kind == ExprKind::UniqueValue || n->kind == ExprKind::Aggregate) && arena.has(c, "query")) {
         n->query = reconstructQuery(arena, arena.get(c, "query").asRef());
     }
     return n;
@@ -2809,6 +2963,20 @@ OpPtr reconstructOp(const CellArena& arena, CellId c)
 double exprCost(const ExprPtr& e);
 double predCost(const PredPtr& p);
 
+bool coordinateSlot(const std::string& name)
+{
+    static const std::set<std::string> coords = [] {
+        std::set<std::string> out;
+        CellArena standard;
+        for (auto type : { "Grid", "Object", "Hole", "Panel", "Pair", "Pixel" })
+            for (auto& d : standard.declaredSlots(type))
+                if (d.type == SlotType::Coord)
+                    out.insert(d.slot);
+        return out;
+    }();
+    return coords.contains(name);
+}
+
 double exprCost(const ExprPtr& e)
 {
     if (!e) return 0.0;
@@ -2821,12 +2989,13 @@ double exprCost(const ExprPtr& e)
     case ExprKind::EnvRef:
     case ExprKind::VarRef:
     case ExprKind::CellConst: return 0.4;
-    case ExprKind::GetSlot: return 0.6 + exprCost(e->lhs);
+    case ExprKind::GetSlot: return 0.6 + (coordinateSlot(e->name) ? 0.5 : 0.0) + exprCost(e->lhs);
     case ExprKind::MapLookup: return 0.9 + exprCost(e->lhs) + exprCost(e->rhs);
     case ExprKind::Arith: return 0.8 + exprCost(e->lhs) + exprCost(e->rhs);
     case ExprKind::NewCell: return 1.0;
     case ExprKind::UniqueValue:
     case ExprKind::Unique: return 1.2 + (e->query.scope == QueryScope::ActiveScene ? 0.0 : 0.3) + predCost(e->query.where);
+    case ExprKind::Aggregate: return 0.9 + (coordinateSlot(e->name) ? 0.5 : 0.0) + (e->query.scope == QueryScope::ActiveScene ? 0.0 : 0.3) + predCost(e->query.where) + exprCost(e->lhs);
     }
     return 1.0;
 }
@@ -2898,13 +3067,23 @@ std::string fmtExpr(const ExprPtr& e)
     case ExprKind::GetSlot: return fmtExpr(e->lhs) + "." + e->name;
     case ExprKind::MapLookup: return "MAP_GET(" + fmtExpr(e->lhs) + ", " + fmtExpr(e->rhs) + ")";
     case ExprKind::Arith: {
-        static const char* kOps[] = { "+", "-", "*", "%" };
+        static const char* kOps[] = { "+", "-", "*", "%", "/" };
         return "(" + fmtExpr(e->lhs) + " " + kOps[static_cast<int>(e->arith)] + " " + fmtExpr(e->rhs) + ")";
     }
     case ExprKind::NewCell: return "NEW(" + e->name + ")";
     case ExprKind::UniqueValue:
         return "UNIQUE_VALUE(" + fmtScopePrefix(e->query) + e->query.typeName + "." + e->name + ", " + fmtPred(e->query.where) + ")";
     case ExprKind::Unique: return "UNIQUE(" + fmtScopePrefix(e->query) + e->query.typeName + " : " + fmtPred(e->query.where) + ")";
+    case ExprKind::Aggregate: {
+        static const char* kAgg[] = { "RANK_DESC", "RANK_ASC", "COUNT_EQ", "MAX", "MIN", "COUNT" };
+        std::string r = std::string(kAgg[static_cast<int>(e->agg)]) + "(";
+        if (e->lhs)
+            r += fmtExpr(e->lhs) + ".";
+        r += e->name + " in " + fmtScopePrefix(e->query) + e->query.typeName;
+        if (e->query.where)
+            r += " where " + fmtPred(e->query.where);
+        return r + ")";
+    }
     }
     return "?";
 }
@@ -3006,6 +3185,15 @@ nlohmann::json exprToJson(const ExprPtr& e)
         j["ql"] = e->query.scopeSlot;
         j["qw"] = predToJson(e->query.where);
         break;
+    case ExprKind::Aggregate:
+        j["n"]   = e->name;
+        j["ag"]  = static_cast<int>(e->agg);
+        j["lhs"] = exprToJson(e->lhs);
+        j["qt"]  = e->query.typeName;
+        j["qs"]  = static_cast<int>(e->query.scope);
+        j["ql"]  = e->query.scopeSlot;
+        j["qw"]  = predToJson(e->query.where);
+        break;
     }
     return j;
 }
@@ -3043,6 +3231,15 @@ ExprPtr exprFromJson(const nlohmann::json& j)
         n->name = j.at("n").get<std::string>();
         [[fallthrough]];
     case ExprKind::Unique:
+        n->query.typeName  = j.at("qt").get<std::string>();
+        n->query.scope     = static_cast<QueryScope>(j.value("qs", 0));
+        n->query.scopeSlot = j.value("ql", std::string {});
+        n->query.where     = predFromJson(j.at("qw"));
+        break;
+    case ExprKind::Aggregate:
+        n->name            = j.at("n").get<std::string>();
+        n->agg             = static_cast<AggOp>(j.at("ag").get<int>());
+        n->lhs             = exprFromJson(j.at("lhs"));
         n->query.typeName  = j.at("qt").get<std::string>();
         n->query.scope     = static_cast<QueryScope>(j.value("qs", 0));
         n->query.scopeSlot = j.value("ql", std::string {});
@@ -3303,8 +3500,8 @@ bool checkExprNative(const ExprPtr& e, std::string* reason)
     case ExprKind::GetSlot:
         return checkExprNative(e->lhs, reason);
     case ExprKind::Arith:
-        if (e->arith == ArithOp::Mod) {
-            if (reason) *reason = "ArithOp::Mod";
+        if (e->arith == ArithOp::Mod || e->arith == ArithOp::Div) {
+            if (reason) *reason = e->arith == ArithOp::Mod ? "ArithOp::Mod" : "ArithOp::Div";
             return false;
         }
         return checkExprNative(e->lhs, reason) && checkExprNative(e->rhs, reason);
@@ -3317,6 +3514,9 @@ bool checkExprNative(const ExprPtr& e, std::string* reason)
     case ExprKind::UniqueValue:
     case ExprKind::Unique:
         if (reason) *reason = "ExprKind::Unique";
+        return false;
+    case ExprKind::Aggregate:
+        if (reason) *reason = "ExprKind::Aggregate";
         return false;
     }
     return false;
@@ -3482,6 +3682,21 @@ bool matchesCell(const CellArena& arena, const PredPtr& pred, const std::string&
     CellArena snapshot = arena;
     return evalPred(snapshot, pred, vars);
 }
+
+Val evaluateExpr(const CellArena& arena, const ExprPtr& expr, const std::string& var, CellId id)
+{
+    BindMap vars;
+    vars[var] = Val::makeRef(id);
+    if (!exprContainsNewCell(expr))
+        return evalExpr(const_cast<CellArena&>(arena), expr, vars);
+    CellArena snapshot = arena;
+    return evalExpr(snapshot, expr, vars);
+}
+
+std::string formatExpr(const ExprPtr& expr) { return fmtExpr(expr); }
+std::string formatPred(const PredPtr& pred) { return fmtPred(pred); }
+double exprCostOf(const ExprPtr& expr) { return exprCost(expr); }
+double predCostOf(const PredPtr& pred) { return predCost(pred); }
 
 bool executeProgram(CellArena& arena, const OpProgram& prog, int maxTicks, ExecutionTrace* trace)
 {

@@ -21,6 +21,7 @@ SynthCapabilities capabilitiesFor(const SynthConfig& cfg)
     caps.maxForwardBinds = cfg.maxForwardBinds;
     caps.rounds          = cfg.rounds;
     caps.beam            = cfg.beam;
+    caps.slack           = cfg.slack;
     switch (cfg.arm) {
     case SynthArm::ArmA_GridOnly:
         caps.eraseInputOnCrop = true;
@@ -106,104 +107,9 @@ namespace {
 int gridH(const GridData& g) { return static_cast<int>(g.size()); }
 int gridW(const GridData& g) { return g.empty() ? 0 : static_cast<int>(g[0].size()); }
 
-struct CellSample
-{
-    const CellArena* arena = nullptr;
-    CellId id              = kNullCell;
-};
+using CellSample = CellRef;
 
-std::vector<PredPtr> candidateAtomicPreds(std::string_view typeName, const std::string& varName, const std::vector<CellSample>& pos)
-{
-    std::vector<PredPtr> atoms;
-    if (pos.empty()) return atoms;
-    ExprPtr v = ExprNode::var(varName);
-
-    std::vector<std::string_view> boolSlots;
-    std::vector<std::string_view> intSlots;
-    std::vector<std::string_view> hasSlots;
-
-    if (typeName == "Panel") {
-        boolSlots = { "isLargest", "isSmallest", "hasMostFg", "hasLeastFg", "hasUniqueFgCount", "hasUniqueColorSet" };
-        intSlots  = { "distinctColors", "uniqueColor", "width", "height", "fgArea" };
-        hasSlots  = { "uniqueColor" };
-    } else if (typeName == "Object") {
-        boolSlots = { "isSmallest", "isLargest", "isHollowFrame", "isSquare", "isRect", "isLine", "touchesBorder", "isRarestColor", "isMostCommonColor", "hasTwin", "hasLargerSameColor" };
-        intSlots  = { "color", "colors", "holeCount", "area", "width", "height" };
-        hasSlots  = { "twinColor", "holes", "inside", "inBbox", "panel" };
-    } else if (typeName == "Hole") {
-        boolSlots = { "isSmallest", "isLargest", "isSquare" };
-        intSlots  = { "area", "width", "height", "islandCount" };
-        hasSlots  = { "islands" };
-    } else if (typeName == "Pair") {
-        intSlots = { "from", "to", "dx", "dy" };
-    }
-
-    for (std::string_view bs : boolSlots) {
-        bool allTrue  = true;
-        bool allFalse = true;
-        for (const auto& s : pos) {
-            Val val = s.arena->get(s.id, bs);
-            if (val.kind != ValKind::Bool) {
-                allTrue = allFalse = false;
-                break;
-            }
-            if (val.asBool()) allFalse = false;
-            else allTrue = false;
-        }
-        if (allTrue) atoms.push_back(PredNode::compare(CmpOp::Eq, ExprNode::get(v, std::string(bs)), ExprNode::litBool(true)));
-        if (allFalse) atoms.push_back(PredNode::compare(CmpOp::Eq, ExprNode::get(v, std::string(bs)), ExprNode::litBool(false)));
-    }
-
-    for (std::string_view hs : hasSlots) {
-        bool allHas  = true;
-        bool noneHas = true;
-        for (const auto& s : pos) {
-            Val val   = s.arena->get(s.id, hs);
-            bool hasV = (val.kind == ValKind::Set) ? !val.items.empty() : !val.isEmpty();
-            if (hasV) noneHas = false;
-            else allHas = false;
-        }
-        if (allHas) atoms.push_back(PredNode::has(v, std::string(hs)));
-        if (noneHas) atoms.push_back(PredNode::not_(PredNode::has(v, std::string(hs))));
-    }
-
-    for (std::string_view is : intSlots) {
-        bool valid = true;
-        int64_t mn = INT64_MAX, mx = INT64_MIN;
-        std::set<int64_t> vals;
-        for (const auto& s : pos) {
-            Val val = s.arena->get(s.id, is);
-            if (val.kind != ValKind::Int) {
-                valid = false;
-                break;
-            }
-            int64_t iv = val.asInt();
-            vals.insert(iv);
-            mn = std::min(mn, iv);
-            mx = std::max(mx, iv);
-        }
-        if (!valid) continue;
-        if (vals.size() == 1 && std::abs(*vals.begin()) <= 16) {
-            atoms.push_back(PredNode::compare(CmpOp::Eq, ExprNode::get(v, std::string(is)), ExprNode::litInt(*vals.begin())));
-        }
-        if (is != "color" && is != "uniqueColor" && is != "from" && is != "to") {
-            if (mn >= 1 && mn <= 9) atoms.push_back(PredNode::compare(CmpOp::Ge, ExprNode::get(v, std::string(is)), ExprNode::litInt(mn)));
-            if (mx >= 0 && mx <= 9) atoms.push_back(PredNode::compare(CmpOp::Le, ExprNode::get(v, std::string(is)), ExprNode::litInt(mx)));
-        }
-    }
-
-    if (typeName == "Object") {
-        std::set<int64_t> posColors;
-        for (const auto& s : pos) posColors.insert(s.arena->get(s.id, "color").asInt(-1));
-        for (int c = 0; c < 10; ++c) {
-            if (!posColors.contains(c)) {
-                atoms.push_back(PredNode::compare(CmpOp::Ne, ExprNode::get(v, "color"), ExprNode::litInt(c)));
-            }
-        }
-    }
-
-    return atoms;
-}
+thread_local InductionStats* activeStats = nullptr;
 
 std::vector<PredPtr> synthesizeBongardSelectors(
     std::string_view typeName,
@@ -212,88 +118,14 @@ std::vector<PredPtr> synthesizeBongardSelectors(
     const std::vector<CellSample>& neg,
     int limit = 4)
 {
-    std::vector<PredPtr> out;
-    if (pos.empty()) return out;
-    if (neg.empty()) {
-        out.push_back(nullptr);
-        return out;
-    }
+    return induceSelectors(typeName, varName, pos, neg, limit, activeStats);
+}
 
-    auto atoms = candidateAtomicPreds(typeName, varName, pos);
-    struct ScoredAtom
-    {
-        PredPtr pred;
-        double cost = 0.0;
-        std::vector<char> excluded;
-        int exCount = 0;
-    };
-    std::vector<ScoredAtom> usable;
-    for (const auto& a : atoms) {
-        bool allPos = true;
-        for (const auto& ps : pos) {
-            if (!matchesCell(*ps.arena, a, varName, ps.id)) {
-                allPos = false;
-                break;
-            }
-        }
-        if (!allPos) continue;
-        std::vector<char> ex(neg.size(), 0);
-        int cnt = 0;
-        for (size_t j = 0; j < neg.size(); ++j) {
-            if (!matchesCell(*neg[j].arena, a, varName, neg[j].id)) {
-                ex[j] = 1;
-                ++cnt;
-            }
-        }
-        if (cnt == 0) continue;
-        OpProgram dummy { OpNode::if_(a, OpNode::erase(ExprNode::env(), "x")) };
-        bool negated = a->kind == PredKind::Not || (a->kind == PredKind::Compare && a->rhs && a->rhs->kind == ExprKind::LitBool && !a->rhs->boolVal);
-        usable.push_back({ a, programCost(dummy) + (negated ? 0.1 : 0), std::move(ex), cnt });
-    }
-
-    std::stable_sort(usable.begin(), usable.end(), [](const ScoredAtom& x, const ScoredAtom& y) {
-        if (std::abs(x.cost - y.cost) > 1e-6) return x.cost < y.cost;
-        return x.exCount > y.exCount;
-    });
-
-    std::vector<std::pair<double, PredPtr>> cands;
-    int totalNeg = static_cast<int>(neg.size());
-    for (const auto& u : usable) {
-        if (u.exCount == totalNeg) {
-            cands.push_back({ u.cost, u.pred });
-        }
-    }
-
-    if (static_cast<int>(cands.size()) < limit) {
-        size_t cap = std::min<size_t>(usable.size(), 24);
-        for (size_t i = 0; i < cap; ++i) {
-            if (usable[i].exCount == totalNeg) continue;
-            for (size_t j = i + 1; j < cap; ++j) {
-                if (usable[j].exCount == totalNeg) continue;
-                bool coversAll = true;
-                for (size_t k = 0; k < neg.size(); ++k) {
-                    if (!usable[i].excluded[k] && !usable[j].excluded[k]) {
-                        coversAll = false;
-                        break;
-                    }
-                }
-                if (coversAll) {
-                    cands.push_back({ usable[i].cost + usable[j].cost + 0.3, PredNode::and_(usable[i].pred, usable[j].pred) });
-                }
-            }
-        }
-    }
-
-    std::stable_sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-    std::set<std::string> seenText;
-    for (auto& [c, p] : cands) {
-        OpProgram tmp { OpNode::if_(p, OpNode::erase(ExprNode::env(), "x")) };
-        std::string key = formatProgram(tmp);
-        if (seenText.insert(key).second) {
-            out.push_back(std::move(p));
-            if (static_cast<int>(out.size()) >= limit) break;
-        }
-    }
+std::vector<const CellArena*> arenaPointers(const std::vector<CellArena>& scenes)
+{
+    std::vector<const CellArena*> out;
+    for (auto& a : scenes)
+        out.push_back(&a);
     return out;
 }
 
@@ -410,10 +242,10 @@ std::vector<FrameHypothesis> discoverFrames(
             }
             if (!winner)
                 break;
-            bestPos.push_back({ &a, winner });
+            bestPos.push_back({ &a, winner, i });
             for (auto id : a.inScene(a.activeScene(), typeName))
                 if (id != winner)
-                    bestNeg.push_back({ &a, id });
+                    bestNeg.push_back({ &a, id, i });
         }
         bool singleDimMatchPerDemo = true;
         for (size_t i = 0; i < train.size(); ++i) {
@@ -422,8 +254,8 @@ std::vector<FrameHypothesis> discoverFrames(
         if (singleDimMatchPerDemo) {
             std::vector<CellSample> pos, neg;
             for (size_t i = 0; i < train.size(); ++i) {
-                pos.push_back({ &inArenas[i], dimMatching[i][0] });
-                for (CellId nm : dimNonMatching[i]) neg.push_back({ &inArenas[i], nm });
+                pos.push_back({ &inArenas[i], dimMatching[i][0], i });
+                for (CellId nm : dimNonMatching[i]) neg.push_back({ &inArenas[i], nm, i });
             }
             for (const auto& sel : synthesizeBongardSelectors(typeName, "_", pos, neg, 3)) {
                 tryEmitCrop(sel);
@@ -432,9 +264,13 @@ std::vector<FrameHypothesis> discoverFrames(
             if (bestPos.size() == train.size())
                 for (auto sel : synthesizeBongardSelectors(typeName, "_", bestPos, bestNeg, 3))
                     tryEmitCrop(sel);
-            for (std::string_view prefBool : { "isLargest", "hasMostFg", "hasLeastFg", "hasUniqueFgCount", "hasUniqueColorSet", "isHollowFrame", "isSmallest" }) {
-                tryEmitCrop(PredNode::compare(CmpOp::Eq, ExprNode::get(ExprNode::var("_"), std::string(prefBool)), ExprNode::litBool(true)));
-            }
+            double chance = 1;
+            for (auto& m : dimMatching)
+                chance /= static_cast<double>(m.size());
+            int tested = 0;
+            for (auto sel : extremalSelectors(arenaPointers(inArenas), typeName, "_"))
+                if (++tested * chance < 1)
+                    tryEmitCrop(sel);
         }
     }
 
@@ -516,195 +352,78 @@ std::vector<OpPtr> buildForwardBindingPrefixes(const std::vector<CellArena>& inA
         }
     }
 
-    binds.push_back(OpNode::set(ExprNode::env(), "reg0", ExprNode::get(ExprNode::unique("Grid", nullptr, QueryScope::ActiveScene), "leastFgColor")));
-    binds.push_back(OpNode::set(ExprNode::env(), "reg0", ExprNode::get(ExprNode::unique("Grid", nullptr, QueryScope::ActiveScene), "mostFgColor")));
-    binds.push_back(OpNode::set(
-        ExprNode::env(),
-        "reg0",
-        ExprNode::get(ExprNode::unique("Object", PredNode::compare(CmpOp::Eq, ExprNode::get(ExprNode::var("_"), "area"), ExprNode::litInt(1))), "color")));
-    binds.push_back(OpNode::set(
-        ExprNode::env(),
-        "reg0",
-        ExprNode::get(ExprNode::unique("Object", PredNode::compare(CmpOp::Eq, ExprNode::get(ExprNode::var("_"), "isSmallest"), ExprNode::litBool(true))), "color")));
-    binds.push_back(OpNode::set(
-        ExprNode::env(),
-        "reg0",
-        ExprNode::get(ExprNode::unique("Object", PredNode::compare(CmpOp::Eq, ExprNode::get(ExprNode::var("_"), "isRarestColor"), ExprNode::litBool(true))), "color")));
+    auto scenes = arenaPointers(inArenas);
+    for (auto& t : sceneTerms(scenes, QueryScope::ActiveScene))
+        if (t.type == SlotType::Color && t.expr->kind == ExprKind::GetSlot)
+            binds.push_back(OpNode::set(ExprNode::env(), "reg0", t.expr));
+    for (auto& sel : extremalSelectors(scenes, "Object", "_")) {
+        bool unique = std::all_of(scenes.begin(), scenes.end(), [&](const CellArena* a) {
+            auto objects = a->queryScoped(QueryScope::ActiveScene, "Object");
+            return std::count_if(objects.begin(), objects.end(), [&](CellId c) { return matchesCell(*a, sel, "_", c); }) == 1;
+        });
+        if (unique)
+            binds.push_back(OpNode::set(ExprNode::env(), "reg0", ExprNode::get(ExprNode::unique("Object", sel), "color")));
+    }
 
     if (static_cast<int>(binds.size()) > caps.maxForwardBinds) binds.resize(static_cast<size_t>(caps.maxForwardBinds));
     return binds;
 }
 
-std::optional<ExprPtr> abduceInputScalarExpr(
+std::vector<Box> toBoxes(const std::vector<CropBox>& boxes)
+{
+    std::vector<Box> out;
+    for (auto& b : boxes)
+        out.push_back({ b.l, b.t, b.r, b.b });
+    return out;
+}
+
+std::vector<ExprPtr> abduceInputScalarExprs(
     const std::vector<CellArena>& inArenas,
     const std::vector<CropBox>& cropBoxes,
     const std::vector<int64_t>& obligation,
-    QueryScope emitScope)
+    QueryScope emitScope,
+    int limit = 2)
 {
-    for (std::string_view gSlot : { "leastFgColor", "mostFgColor", "objectCount", "holeCount" }) {
-        bool ok = true;
-        for (size_t i = 0; i < inArenas.size(); ++i) {
-            CellId g = inArenas[i].activeScene();
-            Val v    = inArenas[i].get(g, gSlot);
-            if (v.kind != ValKind::Int || v.asInt() != obligation[i]) {
-                ok = false;
-                break;
-            }
-        }
-        if (ok) {
-            return ExprNode::get(ExprNode::unique("Grid", nullptr, emitScope), std::string(gSlot));
-        }
-    }
-
-    for (std::string_view typeName : { "Object", "Panel", "Pair", "Hole" }) {
-        std::vector<std::string_view> valSlots;
-        if (typeName == "Object") valSlots = { "color", "area", "width", "height", "holeCount" };
-        else if (typeName == "Panel") valSlots = { "uniqueColor", "fgArea", "distinctColors" };
-        else if (typeName == "Pair") valSlots = { "to", "from", "dx", "dy" };
-        else valSlots = { "area", "islandCount" };
-
-        for (std::string_view vSlot : valSlots) {
-            for (int preferOutside : { 1, 0 }) {
-                std::vector<CellSample> pos, neg;
-                bool possible = true;
-                for (size_t i = 0; i < inArenas.size(); ++i) {
-                    auto all = inArenas[i].queryScoped(QueryScope::ActiveScene, typeName);
-                    std::vector<CellId> matching;
-                    std::vector<CellId> nonMatching;
-                    for (CellId cid : all) {
-                        int cx = static_cast<int>(inArenas[i].get(cid, "left").asInt(-1));
-                        int cy = static_cast<int>(inArenas[i].get(cid, "top").asInt(-1));
-                        bool outside = (cropBoxes[i].l < 0) || !cropBoxes[i].contains(cx, cy);
-                        Val sv       = inArenas[i].get(cid, vSlot);
-                        if (sv.kind == ValKind::Int && sv.asInt() == obligation[i] && (!preferOutside || outside)) {
-                            matching.push_back(cid);
-                        } else {
-                            nonMatching.push_back(cid);
-                        }
-                    }
-                    if (matching.size() != 1) {
-                        possible = false;
-                        break;
-                    }
-                    pos.push_back({ &inArenas[i], matching[0] });
-                    for (CellId nm : nonMatching) neg.push_back({ &inArenas[i], nm });
-                }
-                if (!possible) continue;
-                auto sels = synthesizeBongardSelectors(typeName, "_", pos, neg, 2);
-                for (const auto& sel : sels) {
-                    bool exactUnique = true;
-                    for (size_t i = 0; i < inArenas.size(); ++i) {
-                        int hits = 0;
-                        for (CellId cid : inArenas[i].queryScoped(QueryScope::ActiveScene, typeName)) {
-                            if (matchesCell(inArenas[i], sel, "_", cid))
-                                ++hits;
-                        }
-                        if (hits != 1) {
-                            exactUnique = false;
-                            break;
-                        }
-                    }
-                    if (exactUnique) {
-                        return ExprNode::get(ExprNode::unique(std::string(typeName), sel, emitScope), std::string(vSlot));
-                    }
-                }
-            }
-        }
-    }
-    return std::nullopt;
+    auto boxes = toBoxes(cropBoxes);
+    return solveSceneValues(arenaPointers(inArenas), obligation, emitScope, &boxes, limit, activeStats);
 }
 
-std::optional<OpPtr> abducePreCropMapBuilder(
+std::vector<OpPtr> abduceMapBuilders(
     const std::vector<CellArena>& inArenas,
-    const std::vector<CropBox>& cropBoxes,
+    const std::vector<CropBox>* cropBoxes,
     const std::vector<std::map<int64_t, int64_t>>& reqMaps,
-    std::string_view consumerKeySlot, SynthTelemetry& tel)
+    SynthTelemetry& tel,
+    int limit = 2)
 {
-    auto verifyBuilder = [&](const OpPtr& builderOp) -> bool {
+    std::vector<OpPtr> out;
+    std::vector<Box> boxes;
+    if (cropBoxes)
+        boxes = toBoxes(*cropBoxes);
+    for (auto& src : solveMapSources(arenaPointers(inArenas), reqMaps, cropBoxes ? &boxes : nullptr, activeStats)) {
+        if (static_cast<int>(out.size()) >= limit)
+            break;
         ++tel.producerAttempts;
-        OpProgram p { builderOp };
-        for (size_t i = 0; i < inArenas.size(); ++i) {
+        auto builder = src.builder();
+        OpProgram p { builder };
+        bool ok = true;
+        for (size_t i = 0; i < inArenas.size() && ok; ++i) {
             if (reqMaps[i].empty())
                 continue;
             CellArena test = inArenas[i];
             ExecutionTrace trace;
-            bool ok = executeProgram(test, p, 4000, &trace);
+            ok = executeProgram(test, p, 4000, &trace);
             tel.vmTicks += trace.ticks;
-            if (!ok)
-                return false;
-            CellId mapId = test.get(test.env(), "map0").asRef();
-            if (!test.alive(mapId))
-                return false;
-            for (const auto& [rk, rv] : reqMaps[i]) {
-                Val got = test.mapGet(mapId, rk);
-                if (got.kind != ValKind::Int || got.asInt() != rv)
-                    return false;
+            CellId mapId = ok ? test.get(test.env(), "map0").asRef() : kNullCell;
+            ok = ok && test.alive(mapId);
+            for (auto it = reqMaps[i].begin(); ok && it != reqMaps[i].end(); ++it) {
+                Val got = test.mapGet(mapId, it->first);
+                ok      = got.kind == ValKind::Int && got.asInt() == it->second;
             }
         }
-        return true;
-    };
-
-    if (consumerKeySlot == "color") {
-        OpPtr domFwd = OpNode::forEach(
-            "d",
-            QueryNode { "Pair", nullptr, QueryScope::ActiveScene, "" },
-            OpNode::mapSet(ExprNode::get(ExprNode::env(), "map0"), ExprNode::get(ExprNode::var("d"), "from"), ExprNode::get(ExprNode::var("d"), "to")));
-        if (verifyBuilder(domFwd)) return domFwd;
-
-        OpPtr domRev = OpNode::forEach(
-            "d",
-            QueryNode { "Pair", nullptr, QueryScope::ActiveScene, "" },
-            OpNode::mapSet(ExprNode::get(ExprNode::env(), "map0"), ExprNode::get(ExprNode::var("d"), "to"), ExprNode::get(ExprNode::var("d"), "from")));
-        if (verifyBuilder(domRev)) return domRev;
+        if (ok)
+            out.push_back(builder);
     }
-
-    std::vector<CellSample> outsidePos, insideNeg;
-    bool hasOutsideSplit = true;
-    for (size_t i = 0; i < inArenas.size(); ++i) {
-        if (cropBoxes[i].l < 0) {
-            hasOutsideSplit = false;
-            break;
-        }
-        bool anyOut = false;
-        for (CellId cid : inArenas[i].queryScoped(QueryScope::ActiveScene, "Object")) {
-            int ox = static_cast<int>(inArenas[i].get(cid, "left").asInt());
-            int oy = static_cast<int>(inArenas[i].get(cid, "top").asInt());
-            if (!cropBoxes[i].contains(ox, oy)) {
-                Val kv = inArenas[i].get(cid, consumerKeySlot);
-                Val cv = inArenas[i].get(cid, "color");
-                auto it = reqMaps[i].find(kv.asInt(INT64_MIN));
-                if (kv.kind == ValKind::Int && cv.kind == ValKind::Int && it != reqMaps[i].end() && it->second == cv.asInt()) {
-                    outsidePos.push_back({ &inArenas[i], cid });
-                    anyOut = true;
-                } else {
-                    insideNeg.push_back({ &inArenas[i], cid });
-                }
-            } else {
-                insideNeg.push_back({ &inArenas[i], cid });
-            }
-        }
-        if (!anyOut) hasOutsideSplit = false;
-    }
-
-    std::vector<PredPtr> preFilters { nullptr };
-    if (hasOutsideSplit && !outsidePos.empty()) {
-        for (auto& s : synthesizeBongardSelectors("Object", "s", outsidePos, insideNeg, 3)) {
-            if (s) preFilters.push_back(std::move(s));
-        }
-    }
-
-    for (const auto& pf : preFilters) {
-        OpPtr objMap = OpNode::forEach(
-            "s",
-            QueryNode { "Object", pf, QueryScope::ActiveScene, "" },
-            OpNode::mapSet(
-                ExprNode::get(ExprNode::env(), "map0"),
-                ExprNode::get(ExprNode::var("s"), std::string(consumerKeySlot)),
-                ExprNode::get(ExprNode::var("s"), "color")));
-        if (verifyBuilder(objMap)) return objMap;
-    }
-
-    return std::nullopt;
+    return out;
 }
 
 OpPtr combineSteps(const std::vector<OpPtr>& parts)
@@ -730,40 +449,13 @@ using P      = PredNode;
 using O      = OpNode;
 using Scenes = std::vector<CellArena>;
 
-struct MapSource
+std::vector<MapSource> mapSources(const Scenes& inputs, const std::vector<CropBox>& boxes, size_t limit = 6)
 {
-    std::string type, key, value, consumer;
-    PredPtr filter;
-    OpPtr bind() const
-    {
-        auto src = E::var("_");
-        return O::forEach("_", { type, filter }, O::mapSet(E::get(E::env(), "map0"), E::get(src, key), E::get(src, value)));
-    }
-};
-
-std::vector<MapSource> mapSources(const Scenes& inputs, const std::vector<CropBox>& boxes)
-{
-    std::vector<MapSource> result;
-    if (std::all_of(inputs.begin(), inputs.end(), [](const CellArena& a) { return !a.inScene(a.activeScene(), "Pair").empty(); })) {
-        result.push_back({ "Pair", "from", "to", "color", nullptr });
-        result.push_back({ "Pair", "to", "from", "color", nullptr });
-    }
-    std::vector<CellSample> pos, neg;
-    for (size_t i = 0; i < inputs.size(); ++i) {
-        auto& a = inputs[i];
-        if (boxes[i].l < 0)
-            return result;
-        for (auto id : a.inScene(a.activeScene(), "Object")) {
-            bool outside = a.get(id, "right").asInt() < boxes[i].l || a.get(id, "left").asInt() > boxes[i].r || a.get(id, "bottom").asInt() < boxes[i].t || a.get(id, "top").asInt() > boxes[i].b;
-            (outside ? pos : neg).push_back({ &a, id });
-        }
-    }
-    auto filters = synthesizeBongardSelectors("Object", "_", pos, neg, 2);
-    filters.push_back(nullptr);
-    for (auto f : filters)
-        for (std::string key : { "holeCount", "area", "width", "height", "d8ShapeHash" })
-            result.push_back({ "Object", key, "color", key, f });
-    return result;
+    auto b   = toBoxes(boxes);
+    auto all = mapSourceCatalog(arenaPointers(inputs), &b);
+    if (all.size() > limit)
+        all.resize(limit);
+    return all;
 }
 
 struct Island
@@ -776,6 +468,9 @@ struct Island
     std::vector<GraphDelta> delta;
     double score = 0;
     int round    = 0;
+    OpPtr pending;
+    std::vector<GridData> goals;
+    int slack = 0;
 };
 
 int consensus(const GridPairs& train)
@@ -810,6 +505,40 @@ OpPtr paint(const std::string& type, PredPtr sel, ExprPtr value)
     return op;
 }
 
+std::optional<std::vector<GridData>> projectGoals(const OpPtr& frame, const std::vector<CropBox>& boxes, const Scenes& inputs, const GridPairs& train)
+{
+    if (!frame || (frame->kind != OpKind::CropToCell && !(frame->kind == OpKind::OverlayPanels && frame->reduction == Reduction::Or)))
+        return std::nullopt;
+    std::vector<GridData> goals;
+    for (size_t i = 0; i < train.size(); ++i) {
+        auto& [x, y] = train[i];
+        GridData g(x.size(), std::vector<int>(x.front().size(), -1));
+        if (frame->kind == OpKind::CropToCell) {
+            auto& b = boxes[i];
+            if (b.l < 0 || b.r - b.l + 1 != gridW(y) || b.b - b.t + 1 != gridH(y))
+                return std::nullopt;
+            for (int j = 0; j < gridH(y); ++j)
+                for (int k = 0; k < gridW(y); ++k)
+                    g[b.t + j][b.l + k] = y[j][k];
+        } else {
+            auto& a = inputs[i];
+            int bg  = static_cast<int>(a.get(a.activeScene(), "bg").asInt(0));
+            for (CellId p : a.inScene(a.activeScene(), "Panel")) {
+                int left = static_cast<int>(a.get(p, "left").asInt()), top = static_cast<int>(a.get(p, "top").asInt());
+                if (a.get(p, "width").asInt() != gridW(y) || a.get(p, "height").asInt() != gridH(y))
+                    return std::nullopt;
+                for (int j = 0; j < gridH(y); ++j)
+                    for (int k = 0; k < gridW(y); ++k) {
+                        int now = x[top + j][left + k], want = y[j][k];
+                        g[top + j][left + k] = want == bg ? bg : now == bg ? -1 : now == want ? want : bg;
+                    }
+            }
+        }
+        goals.push_back(std::move(g));
+    }
+    return goals;
+}
+
 using Emit = std::function<void(OpPtr, OpPtr)>;
 
 void proposePaint(const Island& node, const Scenes& inputs, const GridPairs& train, const SynthCapabilities& caps, const Emit& emit, SynthTelemetry& tel)
@@ -823,38 +552,42 @@ void proposePaint(const Island& node, const Scenes& inputs, const GridPairs& tra
             auto& a = scenes[i];
             for (auto id : a.inScene(a.activeScene(), type)) {
                 int value    = -1;
-                bool changed = false;
+                bool changed = false, conflict = false;
                 for (auto px : a.get(id, "pixels").items) {
-                    int c = train[i].second[a.get(px, "y").asInt()][a.get(px, "x").asInt()];
+                    int c = node.goals[i][a.get(px, "y").asInt()][a.get(px, "x").asInt()];
+                    if (c < 0)
+                        continue;
                     if (value >= 0 && c != value) {
-                        value = -1;
+                        conflict = true;
                         break;
                     }
                     value = c;
                     changed |= c != a.get(px, "color").asInt();
                 }
-                cells.push_back({ &a, id });
-                wanted.push_back(changed ? value : -1);
-                if (changed && value >= 0)
+                cells.push_back({ &a, id, i });
+                wanted.push_back(conflict ? -1 : value < 0 ? -2 : changed ? value : -1);
+                if (wanted.back() >= 0)
                     colors.insert(value);
             }
         }
         if (colors.empty())
             continue;
         std::vector<CellSample> pos, neg;
-        std::vector<int64_t> scalar(train.size(), -1);
+        std::vector<int64_t> scalar(train.size(), -1), goal;
         bool uniform = true;
         for (size_t k = 0; k < cells.size(); ++k) {
             auto s = cells[k];
+            if (wanted[k] == -2)
+                continue;
             if (wanted[k] < 0) {
                 neg.push_back(s);
                 continue;
             }
             pos.push_back(s);
-            size_t i = s.arena - scenes.data();
-            if (scalar[i] >= 0 && scalar[i] != wanted[k])
+            goal.push_back(wanted[k]);
+            if (scalar[s.demo] >= 0 && scalar[s.demo] != wanted[k])
                 uniform = false;
-            scalar[i] = wanted[k];
+            scalar[s.demo] = wanted[k];
         }
         auto sels = synthesizeBongardSelectors(type, "x", pos, neg, 3);
         if (colors.size() == 1) {
@@ -870,7 +603,8 @@ void proposePaint(const Island& node, const Scenes& inputs, const GridPairs& tra
             for (int c : colors) {
                 std::vector<CellSample> yes, no;
                 for (size_t k = 0; k < cells.size(); ++k)
-                    (wanted[k] == c ? yes : no).push_back(cells[k]);
+                    if (wanted[k] != -2)
+                        (wanted[k] == c ? yes : no).push_back(cells[k]);
                 for (auto sel : synthesizeBongardSelectors(type, "x", yes, no, 2))
                     emit(nullptr, paint(type, sel, E::litInt(c)));
             }
@@ -890,120 +624,74 @@ void proposePaint(const Island& node, const Scenes& inputs, const GridPairs& tra
                     emit(nullptr, paint(type, sel, E::litInt(pair.second)));
                 }
         }
-        std::map<std::vector<int64_t>, ExprPtr> equations;
-        for (std::string path : { "container.color", "twinColor", "area", "width", "height", "holeCount", "islandCount", "left", "top", "right", "bottom", "fgArea" }) {
-            auto dot         = path.find('.');
-            std::string slot = path.substr(dot + 1);
-            auto expr        = E::var("x");
-            if (dot != std::string::npos)
-                expr = E::get(expr, path.substr(0, dot));
-            std::vector<int64_t> values;
-            for (auto s : pos) {
-                auto src = dot == std::string::npos ? s.id : s.arena->get(s.id, path.substr(0, dot)).asRef();
-                auto v   = s.arena->get(src, slot);
-                if (v.kind != ValKind::Int)
-                    break;
-                values.push_back(v.asInt());
+        auto keepsNegatives = [&](const ExprPtr& value) {
+            return std::all_of(neg.begin(), neg.end(), [&](const CellSample& s) {
+                return evaluateExpr(*s.arena, value, "x", s.id) == s.arena->get(s.id, "color");
+            });
+        };
+        if (colors.size() > 1)
+            for (auto& value : solveCellValues(type, "x", pos, goal, 2, activeStats)) {
+                if (value->kind == ExprKind::LitInt)
+                    continue;
+                if (keepsNegatives(value))
+                    emit(nullptr, paint(type, nullptr, value));
+                for (auto sel : sels)
+                    emit(nullptr, paint(type, sel, value));
             }
-            if (values.size() == pos.size())
-                equations.try_emplace(values, E::get(expr, slot));
-        }
-        std::vector<int64_t> goal;
-        for (int c : wanted)
-            if (c >= 0)
-                goal.push_back(c);
-        if (auto it = equations.find(goal); it != equations.end())
-            for (auto sel : sels)
-                emit(nullptr, paint(type, sel, it->second));
 
         if (!sels.empty() && uniform && colors.size() > 1 && std::find(scalar.begin(), scalar.end(), -1) == scalar.end()) {
             auto send = [&](ExprPtr val, OpPtr bind = nullptr) {
                 for (auto sel : sels)
                     emit(bind, paint(type, sel, val));
             };
-            if (auto expr = abduceInputScalarExpr(scenes, std::vector<CropBox>(train.size()), scalar, QueryScope::ActiveScene))
-                send(*expr);
+            for (auto& expr : abduceInputScalarExprs(scenes, std::vector<CropBox>(train.size()), scalar, QueryScope::ActiveScene)) {
+                send(expr);
+                if (keepsNegatives(expr))
+                    emit(nullptr, paint(type, nullptr, expr));
+            }
             if (node.prefix)
                 send(E::get(E::env(), "reg0"));
             if (node.frame && !node.prefix && (caps.allowOriginalInputScope || caps.allowDemandBindings)) {
                 bool direct = caps.allowOriginalInputScope;
                 ++tel.producerAttempts;
-                if (auto expr = abduceInputScalarExpr(inputs, node.boxes, scalar, direct ? QueryScope::OriginalInput : QueryScope::ActiveScene)) {
+                for (auto& expr : abduceInputScalarExprs(inputs, node.boxes, scalar, direct ? QueryScope::OriginalInput : QueryScope::ActiveScene)) {
                     if (direct)
-                        send(*expr);
+                        send(expr);
                     else
-                        send(E::get(E::env(), "reg0"), O::set(E::env(), "reg0", *expr));
+                        send(E::get(E::env(), "reg0"), O::set(E::env(), "reg0", expr));
                 }
             }
         }
         if (type != "Object" || colors.size() < 2)
             continue;
-        for (std::string key : { "color", "holeCount", "area", "width", "height", "d8ShapeHash" }) {
-            std::vector<std::map<int64_t, int64_t>> required(train.size());
-            bool valid = true;
-            for (size_t k = 0; k < cells.size(); ++k) {
-                if (wanted[k] < 0)
-                    continue;
-                auto s = cells[k];
-                auto v = s.arena->get(s.id, key);
-                if (v.kind != ValKind::Int) {
-                    valid = false;
-                    break;
-                }
-                auto [it, fresh] = required[s.arena - scenes.data()].emplace(v.asInt(), wanted[k]);
-                if (!fresh && it->second != wanted[k]) {
-                    valid = false;
-                    break;
-                }
-            }
-            if (!valid)
-                continue;
-            auto map = E::get(E::env(), "map0"), k = E::get(E::var("x"), key);
+        auto map = E::get(E::env(), "map0");
+        for (auto& key : functionalKeys(type, "x", pos, goal, train.size(), 6)) {
+            auto k     = key.term.expr;
             auto apply = paint(type, P::mapHas(map, k), E::mapGet(map, k));
             if (node.prefix) {
-                if (scenes.front().has(scenes.front().env(), "map0")) {
-                    if (caps.matchedMaps && node.prefix->kind == OpKind::For) {
-                        auto& source = node.prefix->body->e2->name;
-                        if ((source == "from" || source == "to" ? "color" : source) != key)
-                            continue;
-                    }
+                if (scenes.front().has(scenes.front().env(), "map0"))
                     emit(nullptr, apply);
+                continue;
+            }
+            if (key.constant && key.merged.size() <= 10)
+                emit(nullptr, combineSteps({ literalTable(key.merged), apply }));
+            if (!node.frame) {
+                if (!node.pending)
+                    for (auto& b : abduceMapBuilders(scenes, nullptr, key.required, tel, 1))
+                        emit(nullptr, combineSteps({ b, apply }));
+                continue;
+            }
+            if (caps.allowOriginalInputScope) {
+                auto boxes = toBoxes(node.boxes);
+                for (auto& src : solveMapSources(arenaPointers(inputs), key.required, &boxes, activeStats)) {
+                    for (auto sel : sels)
+                        emit(nullptr, paint(type, sel, src.lookup(k, QueryScope::OriginalInput)));
+                    break;
                 }
-                continue;
             }
-            if (key == "color" && !scenes.front().inScene(scenes.front().activeScene(), "Pair").empty()) {
-                if (auto b = abducePreCropMapBuilder(scenes, std::vector<CropBox>(train.size()), required, key, tel))
-                    emit(nullptr, combineSteps({ *b, apply }));
-            }
-            if (!node.frame)
-                continue;
-            if (caps.matchedMaps) {
-                for (auto& src : mapSources(inputs, node.boxes)) {
-                    if (src.consumer != key)
-                        continue;
-                    if (caps.allowOriginalInputScope) {
-                        auto match = P::compare(CmpOp::Eq, E::get(E::var("_"), src.key), k);
-                        if (src.filter)
-                            match = P::and_(src.filter, match);
-                        auto direct = E::uniqueValue({ src.type, match, QueryScope::OriginalInput }, src.value);
-                        for (auto sel : sels)
-                            emit(nullptr, paint(type, sel, direct));
-                    } else if (caps.allowDemandBindings) {
-                        ++tel.producerAttempts;
-                        emit(src.bind(), apply);
-                    }
-                }
-                continue;
-            }
-            if (caps.allowOriginalInputScope && key == "color") {
-                auto pair = E::unique("Pair", P::compare(CmpOp::Eq, E::get(E::var("_"), "from"), k), QueryScope::OriginalInput);
-                for (auto sel : sels)
-                    emit(nullptr, paint(type, sel, E::get(pair, "to")));
-            }
-            if (caps.allowDemandBindings) {
-                if (auto b = abducePreCropMapBuilder(inputs, node.boxes, required, key, tel))
-                    emit(*b, apply);
-            }
+            if (caps.allowDemandBindings)
+                for (auto& b : abduceMapBuilders(inputs, &node.boxes, key.required, tel))
+                    emit(b, apply);
         }
     }
 }
@@ -1012,7 +700,12 @@ void proposeBridges(const Island& node, const GridPairs& train, const Emit& emit
 {
     if (!std::all_of(node.delta.begin(), node.delta.end(), [](auto& d) { return d.backgroundOnly; }))
         return;
-    for (std::string slot : { "bridgeColor", "rowBridge", "columnBridge", "diagonalBridge", "antiDiagonalBridge" }) {
+    std::vector<const CellArena*> scenes;
+    for (auto& a : node.scenes)
+        scenes.push_back(&a);
+    for (auto& [slot, kind, target] : discoverSchema(scenes, "Pixel")) {
+        if (kind != SlotType::Color || slot == "color")
+            continue;
         int literal   = -1;
         bool constant = true, copy = true;
         int support = 0;
@@ -1049,19 +742,134 @@ void proposeBridges(const Island& node, const GridPairs& train, const Emit& emit
     }
 }
 
+void proposePixels(const Island& node, const Emit& emit)
+{
+    struct PixelClass
+    {
+        CellSample cell;
+        int color    = 0;
+        int goal     = -1;
+        bool mixed   = false;
+        bool changed() const { return !mixed && goal >= 0 && goal != color; }
+    };
+    auto scenes = arenaPointers(node.scenes);
+    auto schema = discoverSchema(scenes, "Pixel");
+    std::vector<PixelClass> classes;
+    std::set<int> colors;
+    for (size_t i = 0; i < scenes.size(); ++i) {
+        auto& a = *scenes[i];
+        std::vector<SlotId> slots;
+        for (auto& s : schema)
+            slots.push_back(a.findSlot(s.slot));
+        std::map<std::vector<int64_t>, size_t> index;
+        auto pixels = a.get(a.activeScene(), "pixels").items;
+        int width   = gridW(node.goals[i]);
+        if (static_cast<int>(pixels.size()) != width * gridH(node.goals[i]))
+            return;
+        for (size_t j = 0; j < pixels.size(); ++j) {
+            int goal = node.goals[i][j / width][j % width];
+            if (goal < 0)
+                continue;
+            std::vector<int64_t> key;
+            for (auto s : slots) {
+                Val v = a.get(pixels[j], s);
+                key.push_back(v.isEmpty() ? kNoValue : v.kind == ValKind::Ref ? static_cast<int64_t>(v.asRef()) : v.num);
+            }
+            auto [it, fresh] = index.emplace(std::move(key), classes.size());
+            if (fresh)
+                classes.push_back({ { &a, pixels[j], i }, static_cast<int>(a.get(pixels[j], "color").asInt()), goal });
+            else if (classes[it->second].goal != goal)
+                classes[it->second].mixed = true;
+        }
+    }
+    std::vector<CellSample> cells, changed;
+    std::vector<int64_t> goals;
+    for (auto& c : classes) {
+        cells.push_back(c.cell);
+        if (c.changed()) {
+            colors.insert(c.goal);
+            changed.push_back(c.cell);
+            goals.push_back(c.goal);
+        }
+    }
+    if (changed.empty())
+        return;
+
+    using Indices  = std::vector<size_t>;
+    auto x         = E::var("x");
+    auto table     = indexCells("Pixel", "x", cells, activeStats);
+    size_t support = std::min<size_t>(2, scenes.size());
+    auto cover     = [&](const Indices& pos, const Indices& neg, const ExprPtr& value, int limit) {
+        std::set<size_t> demos;
+        for (size_t i : pos)
+            demos.insert(cells[i].demo);
+        if (demos.size() < support)
+            return false;
+        auto sels = induceSelectors(table, pos, neg, limit);
+        for (auto& sel : sels)
+            emit(nullptr, paint("Pixel", sel, value));
+        return !sels.empty();
+    };
+
+    for (int color : colors.size() <= 6 ? colors : std::set<int> {}) {
+        Indices pos, neg;
+        for (size_t i = 0; i < classes.size(); ++i)
+            if (classes[i].changed() && classes[i].goal == color)
+                pos.push_back(i);
+            else if (classes[i].mixed || classes[i].goal != color)
+                neg.push_back(i);
+        if (cover(pos, neg, E::litInt(color), 2))
+            continue;
+        for (auto& s : schema) {
+            if (s.slot == "color")
+                continue;
+            Indices part;
+            for (size_t i : pos)
+                if (cells[i].arena->has(cells[i].id, s.slot))
+                    part.push_back(i);
+            if (!part.empty() && part.size() < pos.size())
+                cover(part, neg, E::litInt(color), 1);
+        }
+    }
+    if (colors.size() < 2)
+        return;
+    auto copy = [&](const ExprPtr& value, int limit) {
+        Indices pos, neg;
+        for (size_t i = 0; i < classes.size(); ++i) {
+            int64_t got = evaluateExpr(*cells[i].arena, value, "x", cells[i].id).asInt(-1);
+            if (classes[i].mixed || got != classes[i].goal)
+                neg.push_back(i);
+            else if (classes[i].changed())
+                pos.push_back(i);
+        }
+        cover(pos, neg, value, limit);
+    };
+    for (auto& value : solveCellValues("Pixel", "x", changed, goals, 2, activeStats))
+        if (value->kind != ExprKind::LitInt)
+            copy(value, 2);
+    for (auto& s : schema) {
+        if (s.slot == "color")
+            continue;
+        if (s.type == SlotType::Color)
+            copy(E::get(x, s.slot), 1);
+        else if (s.type == SlotType::Ref && s.target == "Object")
+            copy(E::get(E::get(x, s.slot), "color"), 1);
+    }
+}
+
 void proposeMotion(const Island& node, const Scenes& targets, const Scenes& inputs, const SynthCapabilities& caps, const Emit& emit)
 {
     using Vector = std::pair<int, int>;
     std::map<Vector, std::vector<CellSample>> groups;
     std::vector<CellSample> all, moving;
     std::vector<int64_t> dxs, dys;
-    bool unique = true;
+    std::vector<std::pair<CellSample, std::set<Vector>>> candidates;
+    std::map<Vector, int> votes;
     for (size_t i = 0; i < targets.size(); ++i) {
         auto& a = node.scenes[i];
         auto& b = targets[i];
-        std::set<Vector> directions;
         for (auto id : a.inScene(a.activeScene(), "Object")) {
-            CellSample sample { &a, id };
+            CellSample sample { &a, id, i };
             all.push_back(sample);
             if (node.delta[i].unmatchedTargets.empty())
                 continue;
@@ -1074,23 +882,42 @@ void proposeMotion(const Island& node, const Scenes& targets, const Scenes& inpu
                 if (dx || dy)
                     matches.emplace(dx, dy);
             }
-            if (matches.size() != 1)
-                continue;
-            auto [dx, dy] = *matches.begin();
-            int len       = std::gcd(std::abs(dx), std::abs(dy));
-            Vector dir { dx / len, dy / len };
-            groups[dir].push_back(sample);
-            if (len > 1)
-                groups[{ dx, dy }].push_back(sample);
-            directions.insert(dir);
-            moving.push_back(sample);
+            for (auto v : matches)
+                ++votes[v];
+            if (!matches.empty())
+                candidates.emplace_back(sample, std::move(matches));
         }
-        if (directions.size() != 1)
+    }
+    std::vector<std::set<Vector>> directions(targets.size());
+    for (auto& [sample, matches] : candidates) {
+        auto best = *matches.begin();
+        bool tie  = false;
+        for (auto v : matches)
+            if (votes[v] > votes[best]) {
+                best = v;
+                tie  = false;
+            } else if (v != best && votes[v] == votes[best]) {
+                tie = true;
+            }
+        if (tie)
+            continue;
+        auto [dx, dy] = best;
+        int len       = std::gcd(std::abs(dx), std::abs(dy));
+        Vector dir { dx / len, dy / len };
+        groups[dir].push_back(sample);
+        if (len > 1)
+            groups[{ dx, dy }].push_back(sample);
+        directions[sample.demo].insert(dir);
+        moving.push_back(sample);
+    }
+    bool unique = true;
+    for (auto& d : directions) {
+        if (d.size() != 1) {
             unique = false;
-        else {
-            dxs.push_back(directions.begin()->first);
-            dys.push_back(directions.begin()->second);
+            break;
         }
+        dxs.push_back(d.begin()->first);
+        dys.push_back(d.begin()->second);
     }
     auto send = [&](const std::vector<CellSample>& pos, ExprPtr dx, ExprPtr dy, bool repeat, EdgePolicy edge, bool trail, OpPtr bind) {
         std::vector<CellSample> neg;
@@ -1117,6 +944,8 @@ void proposeMotion(const Island& node, const Scenes& targets, const Scenes& inpu
         if (pos.size() < std::min<size_t>(2, targets.size()))
             continue;
         send(pos, E::litInt(x), E::litInt(y), false, EdgePolicy::Stop, false, nullptr);
+        if (pos.size() < all.size())
+            send(all, E::litInt(x), E::litInt(y), false, EdgePolicy::Stop, false, nullptr);
         if (std::max(std::abs(x), std::abs(y)) == 1) {
             send(pos, E::litInt(x), E::litInt(y), true, EdgePolicy::Stop, false, nullptr);
             for (auto edge : { EdgePolicy::Wrap, EdgePolicy::Bounce }) {
@@ -1129,7 +958,8 @@ void proposeMotion(const Island& node, const Scenes& targets, const Scenes& inpu
         auto resolve = [&](const std::vector<int64_t>& vs) -> ExprPtr {
             if (std::all_of(vs.begin(), vs.end(), [&](auto v) { return v == vs.front(); }))
                 return E::litInt(vs.front());
-            return abduceInputScalarExpr(inputs, node.boxes, vs, QueryScope::ActiveScene).value_or(nullptr);
+            auto found = abduceInputScalarExprs(inputs, node.boxes, vs, QueryScope::ActiveScene, 1);
+            return found.empty() ? nullptr : found.front();
         };
         auto x = resolve(dxs), y = resolve(dys);
         if (x && y && (x->kind != ExprKind::LitInt || y->kind != ExprKind::LitInt))
@@ -1170,9 +1000,9 @@ void proposeStamp(const Island& node, const Scenes& inputs, const SynthCapabilit
             bool outside = a.get(id, "right").asInt() < box.l || a.get(id, "left").asInt() > box.r || a.get(id, "bottom").asInt() < box.t || a.get(id, "top").asInt() > box.b;
             if (outside && a.get(id, "colors").asInt() >= 2) {
                 candidates.push_back(id);
-                pos.push_back({ &a, id });
+                pos.push_back({ &a, id, i });
             } else {
-                neg.push_back({ &a, id });
+                neg.push_back({ &a, id, i });
             }
         }
         if (candidates.empty())
@@ -1304,6 +1134,12 @@ std::vector<SynthCandidate> synthesizeCore(const GridPairs& train, const SynthCa
     int bg = (cache && cache->bg == consensus(train)) ? cache->bg : consensus(train);
     bool useCache = cache && indices && indices->size() == train.size() && cache->bg == bg;
     std::set<std::string> seen;
+    struct StatsScope
+    {
+        InductionStats* saved;
+        explicit StatsScope(InductionStats* now) : saved(activeStats) { activeStats = now; }
+        ~StatsScope() { activeStats = saved; }
+    } statsScope(&tel.induction);
     struct Parse
     {
         Scenes inputs, targets;
@@ -1321,7 +1157,15 @@ std::vector<SynthCandidate> synthesizeCore(const GridPairs& train, const SynthCa
         auto& parse = parses.at(mode);
         double err = 0, prior = 0;
         for (size_t i = 0; i < train.size(); ++i) {
-            auto d = diffScenes(node.scenes[i], parse.targets[i]);
+            GraphDelta d;
+            if (node.pending) {
+                CellArena projected = node.scenes[i];
+                if (!run(projected, { node.pending, mode, bg }, tel))
+                    return;
+                d = diffScenes(projected, parse.targets[i]);
+            } else {
+                d = diffScenes(node.scenes[i], parse.targets[i]);
+            }
             if (d.dimErr)
                 return;
             err += d.error;
@@ -1329,11 +1173,15 @@ std::vector<SynthCandidate> synthesizeCore(const GridPairs& train, const SynthCa
                 prior += parent->delta[i].error;
             node.delta.push_back(std::move(d));
         }
-        if (parent && err >= prior)
-            return;
-        auto root = combineSteps({ node.prefix, node.frame, node.tail });
+        if (parent && err >= prior) {
+            if (parent->slack <= 0 || err > 1.5 * prior)
+                return;
+            node.slack = parent->slack - 1;
+            ++tel.slackSteps;
+        }
+        auto root = combineSteps({ node.prefix, node.frame, node.tail, node.pending });
         OpProgram p { root, mode, bg };
-        node.score = programCost(p) + 10 * err;
+        node.score = programCost(p) + 10 * err + (node.pending ? 0.5 : 0.0);
         if (!err) {
             if (!node.frame && !node.tail)
                 return;
@@ -1365,7 +1213,7 @@ std::vector<SynthCandidate> synthesizeCore(const GridPairs& train, const SynthCa
                 reads.insert(trace.reads.begin(), trace.reads.end());
                 if (node.prefix && !necessary) {
                     auto b    = parse.inputs[i];
-                    necessary = !run(b, { combineSteps({ node.frame, node.tail }), mode, bg }, tel) || b.extractGrid() != train[i].second;
+                    necessary = !run(b, { combineSteps({ node.frame, node.tail, node.pending }), mode, bg }, tel) || b.extractGrid() != train[i].second;
                 }
             }
             tel.replayUs += elapsedUs(tr);
@@ -1382,6 +1230,7 @@ std::vector<SynthCandidate> synthesizeCore(const GridPairs& train, const SynthCa
         std::vector<uint64_t> key { static_cast<uint64_t>(mode) };
         for (auto& a : node.scenes)
             key.push_back(a.stateHash());
+        key.push_back(node.pending ? std::hash<std::string> {}(identity({ node.pending, mode, bg })) : 0);
         auto& bucket = buckets[key];
         for (size_t index : bucket) {
             auto& prev = next[index].island;
@@ -1440,7 +1289,7 @@ std::vector<SynthCandidate> synthesizeCore(const GridPairs& train, const SynthCa
             if (caps.matchedMaps && fh.cropOp && caps.allowForwardBindings) {
                 std::erase_if(prefixes, [](auto p) { return p && p->kind == OpKind::For; });
                 for (auto& src : mapSources(inputs, fh.cropBoxes))
-                    prefixes.push_back(src.bind());
+                    prefixes.push_back(src.builder());
             }
             for (auto pre : prefixes) {
                 if (fh.cropOp) {
@@ -1449,6 +1298,9 @@ std::vector<SynthCandidate> synthesizeCore(const GridPairs& train, const SynthCa
                         ++tel.producerAttempts;
                 }
                 Island node { inputs, pre, fh.cropOp, nullptr, fh.cropBoxes };
+                node.slack = caps.slack;
+                for (auto& pair : train)
+                    node.goals.push_back(pair.second);
                 if (!fh.cropOp)
                     for (auto& a : node.scenes)
                         a.preserveInput();
@@ -1467,6 +1319,17 @@ std::vector<SynthCandidate> synthesizeCore(const GridPairs& train, const SynthCa
                 if (ok)
                     accept(mode, std::move(node), nullptr);
             }
+            if (caps.rounds < 2 || !fh.cropOp)
+                continue;
+            if (auto goals = projectGoals(fh.cropOp, fh.cropBoxes, inputs, train)) {
+                Island node { inputs, nullptr, nullptr, nullptr, std::vector<CropBox>(train.size()) };
+                node.pending = fh.cropOp;
+                node.goals   = std::move(*goals);
+                node.round   = 1;
+                node.slack   = caps.slack;
+                ++tel.projectedIslands;
+                accept(mode, std::move(node), nullptr);
+            }
         }
     }
     auto prune = [&]() {
@@ -1482,9 +1345,12 @@ std::vector<SynthCandidate> synthesizeCore(const GridPairs& train, const SynthCa
             chosen.insert(best);
         }
         std::set<std::string> memory;
+        std::set<ParseMode> projected;
         for (size_t j = 0; j < next.size(); ++j) {
             auto& island = next[j].island;
             if (island.prefix && memory.insert(identity({ island.prefix, next[j].mode })).second)
+                chosen.insert(j);
+            if (island.pending && projected.insert(next[j].mode).second)
                 chosen.insert(j);
         }
         frontier.clear();
@@ -1504,17 +1370,20 @@ std::vector<SynthCandidate> synthesizeCore(const GridPairs& train, const SynthCa
             tel.deepestRound        = std::max(tel.deepestRound, node.round + 1);
             auto& [inputs, targets] = parses.at(mode);
             auto emit               = [&](OpPtr bind, OpPtr step) {
-                if (bind && node.prefix)
+                if (bind && (node.prefix || node.pending))
                     return;
                 auto prefix  = bind ? bind : node.prefix;
                 auto tail    = combineSteps({ node.tail, step });
-                auto program = OpProgram { combineSteps({ prefix, node.frame, tail }), mode, bg };
+                auto program = OpProgram { combineSteps({ prefix, node.frame, tail, node.pending }), mode, bg };
                 if (!seen.insert(identity(program)).second)
                     return;
                 ++tel.candidatesGenerated;
                 auto tb = std::chrono::steady_clock::now();
                 Island child { bind ? inputs : node.scenes, prefix, node.frame, tail, node.boxes };
-                child.round = node.round + 1;
+                child.round   = node.round + 1;
+                child.pending = node.pending;
+                child.goals   = node.goals;
+                child.slack   = node.slack;
                 for (auto& a : child.scenes)
                     if (!run(a, bind ? program : OpProgram { step, mode, bg }, tel)) {
                         tel.branchUs += elapsedUs(tb);
@@ -1526,6 +1395,11 @@ std::vector<SynthCandidate> synthesizeCore(const GridPairs& train, const SynthCa
             int64_t subBefore = tel.branchUs + tel.hashUs + tel.replayUs;
             auto ts           = std::chrono::steady_clock::now();
             proposePaint(node, inputs, train, caps, emit, tel);
+            proposePixels(node, emit);
+            if (node.pending) {
+                tel.selectUs += std::max<int64_t>(0, elapsedUs(ts) - (tel.branchUs + tel.hashUs + tel.replayUs - subBefore));
+                continue;
+            }
             if (caps.allowTemplateBindings && node.frame && (mode == ParseMode::Multi8 || mode == ParseMode::Figs8))
                 proposeStamp(node, inputs, caps, emit);
             if (!node.prefix || node.tail) {
@@ -1620,7 +1494,7 @@ std::vector<SynthCandidate> synthesizePrograms(const GridPairs& train, const Syn
     std::vector<size_t> allIdx(train.size());
     std::iota(allIdx.begin(), allIdx.end(), 0);
     auto raw = synthesizeCore(train, caps, tel, &cache, &allIdx);
-    if (cfg.verifyLopo && train.size() >= 2 && !raw.empty()) {
+    if (train.size() >= 2 && (cfg.auditFolds || (cfg.verifyLopo && !raw.empty()))) {
         std::map<std::string, int> recovered;
         for (size_t k = 0; k < train.size(); ++k) {
             auto rest = train;
@@ -1659,6 +1533,8 @@ std::vector<SynthCandidate> synthesizePrograms(const GridPairs& train, const Syn
                 auto pred = a.extractGrid();
                 if (!pred)
                     continue;
+                if (cfg.auditFolds)
+                    tel.foldFits.push_back({ k, fc.program, fc.cost, *pred == train[k].second });
                 if (std::find(distinct.begin(), distinct.end(), *pred) == distinct.end())
                     distinct.push_back(*pred);
                 if (*pred != train[k].second)
@@ -1672,10 +1548,16 @@ std::vector<SynthCandidate> synthesizePrograms(const GridPairs& train, const Syn
             tel.lopoTop1 += rank == 1;
             tel.lopoPass2 += rank > 0 && rank <= 2;
             tel.lopoCoverage += rank > 0;
+            tel.lopoSilent += distinct.empty();
             for (auto& key : hits)
                 ++recovered[key];
         }
-        if (tel.lopoPass2 != static_cast<int>(train.size()))
+        for (auto& c : raw)
+            if (auto it = recovered.find(identity(c.program)); it != recovered.end())
+                c.foldsRecovered = it->second;
+        if (!cfg.verifyLopo)
+            return raw;
+        if (!tel.lopoPass2 || tel.lopoPass2 + tel.lopoSilent != static_cast<int>(train.size()))
             return { };
         std::erase_if(raw,[&](const auto& c){ return !recovered.contains(identity(c.program)); });
         for (auto& c : raw)

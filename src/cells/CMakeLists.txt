@@ -7,6 +7,10 @@ add_library(cells-lib STATIC
     AstImpl.h
     CellArena.cc
     CellArena.h
+    CellGraphInduction.cc
+    CellGraphInduction.h
+    CellGraphRecovery.cc
+    CellGraphRecovery.h
     CellGraphSolver.cc
     CellGraphSolver.h
     Cells.cc
