@@ -502,10 +502,10 @@ bool validGridPairs(const GridPairs& train)
     return true;
 }
 
-ParsedCache buildParsedCache(const GridPairs& train, SynthTelemetry& tel)
+ParsedCache buildParsedCache(const GridPairs& train, int bg, SynthTelemetry& tel)
 {
     ParsedCache cache;
-    cache.bg = consensus(train);
+    cache.bg = bg;
     auto t0  = std::chrono::steady_clock::now();
     for (auto mode : { ParseMode::Parts4, ParseMode::Figs8, ParseMode::Multi8, ParseMode::ByColor }) {
         auto& [inputs, targets] = cache.byMode[mode];
@@ -536,12 +536,11 @@ bool supported(const OpPtr& op, const std::map<const OpNode*, int>& counts, int 
     return supported(op->body, counts, need) && supported(op->alt, counts, need);
 }
 
-std::vector<SynthCandidate> synthesizeCore(const GridPairs& train, const SynthCapabilities& caps, SynthTelemetry& tel, const ParsedCache* cache = nullptr, const std::vector<size_t>* indices = nullptr)
+std::vector<SynthCandidate> synthesizeCore(const GridPairs& train, const SynthCapabilities& caps, SynthTelemetry& tel, int bg, const ParsedCache* cache = nullptr, const std::vector<size_t>* indices = nullptr)
 {
     std::vector<SynthCandidate> found;
     if (caps.rounds <= 0 || !validGridPairs(train))
         return found;
-    int bg = (cache && cache->bg == consensus(train)) ? cache->bg : consensus(train);
     bool useCache = cache && indices && indices->size() == train.size() && cache->bg == bg;
     std::set<std::string> seen;
     struct StatsScope
@@ -585,8 +584,10 @@ std::vector<SynthCandidate> synthesizeCore(const GridPairs& train, const SynthCa
         double mean = err / static_cast<double>(train.size());
         if (!parent && !node.pending && (tel.startError < 0 || mean < tel.startError))
             tel.startError = mean;
-        if (tel.bestError < 0 || mean < tel.bestError)
-            tel.bestError = mean;
+        if (tel.bestError < 0 || mean < tel.bestError) {
+            tel.bestError   = mean;
+            tel.bestProgram = formatProgram({ combineSteps({ node.prefix, node.frame, node.tail, node.pending }), mode, bg });
+        }
         if (parent && err >= prior) {
             if (parent->slack <= 0 || err > 1.5 * prior)
                 return;
@@ -869,19 +870,17 @@ std::optional<GridData> predictWithArm(const OpProgram& prog, const GridData& in
     return arena.extractGrid();
 }
 
-std::vector<SynthCandidate> synthesizePrograms(const GridPairs& train, const SynthConfig& cfg, SynthTelemetry* telemetry)
+static std::vector<SynthCandidate> synthesizeOn(const GridPairs& train, const SynthConfig& cfg, SynthTelemetry& tel, std::optional<int> forced)
 {
-    SynthTelemetry local;
-    auto& tel = telemetry ? *telemetry : local;
-    tel       = { };
-    tel.arm   = cfg.arm;
-    if (!validGridPairs(train))
-        return { };
-    ParsedCache cache = buildParsedCache(train, tel);
+    tel     = { };
+    tel.arm = cfg.arm;
+    auto background   = [&](const GridPairs& pairs) { return forced ? *forced : consensus(pairs); };
+    ParsedCache cache = buildParsedCache(train, background(train), tel);
+    tel.background    = cache.bg;
     auto caps         = capabilitiesFor(cfg);
     std::vector<size_t> allIdx(train.size());
     std::iota(allIdx.begin(), allIdx.end(), 0);
-    auto raw = synthesizeCore(train, caps, tel, &cache, &allIdx);
+    auto raw = synthesizeCore(train, caps, tel, cache.bg, &cache, &allIdx);
     if (train.size() >= 2 && (cfg.auditFolds || (cfg.verifyLopo && !raw.empty()))) {
         std::map<std::string, int> recovered;
         for (size_t k = 0; k < train.size(); ++k) {
@@ -892,7 +891,7 @@ std::vector<SynthCandidate> synthesizePrograms(const GridPairs& train, const Syn
             for (size_t j = 0; j < train.size(); ++j)
                 if (j != k) foldIdx.push_back(j);
             SynthTelemetry fold;
-            auto programs = synthesizeCore(rest, caps, fold, &cache, &foldIdx);
+            auto programs = synthesizeCore(rest, caps, fold, background(rest), &cache, &foldIdx);
             tel.foldStates += fold.statesExpanded;
             tel.foldCandidates += fold.candidatesGenerated;
             tel.vmTicks += fold.vmTicks;
@@ -961,4 +960,28 @@ std::vector<SynthCandidate> synthesizePrograms(const GridPairs& train, const Syn
     }
     return raw;
 }
+
+std::vector<SynthCandidate> synthesizePrograms(const GridPairs& train, const SynthConfig& cfg, SynthTelemetry* telemetry)
+{
+    SynthTelemetry local;
+    auto& tel = telemetry ? *telemetry : local;
+    tel       = { };
+    tel.arm   = cfg.arm;
+    if (!validGridPairs(train))
+        return { };
+    auto found = synthesizeOn(train, cfg, tel, std::nullopt);
+    auto black = [](const auto& pair) { return std::any_of(pair.first.begin(), pair.first.end(), [](auto& row) { return std::find(row.begin(), row.end(), 0) != row.end(); }); };
+    if (!found.empty() || consensus(train) == 0 || !std::all_of(train.begin(), train.end(), black))
+        return found;
+    SynthTelemetry second;
+    found = synthesizeOn(train, cfg, second, 0);
+    if (!found.empty() || second.bestError < tel.bestError)
+        std::swap(tel, second);
+    for (auto field : { &SynthTelemetry::parseUs, &SynthTelemetry::selectUs, &SynthTelemetry::branchUs, &SynthTelemetry::hashUs, &SynthTelemetry::replayUs })
+        tel.*field += second.*field;
+    for (auto field : { &SynthTelemetry::statesExpanded, &SynthTelemetry::candidatesGenerated })
+        tel.*field += second.*field;
+    return found;
+}
+
 } // namespace infocell::cells::graph

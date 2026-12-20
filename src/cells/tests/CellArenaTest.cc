@@ -1349,6 +1349,63 @@ TEST(CellArenaTest, Milestone7_CanvasLinksReachTheSource)
     EXPECT_EQ(color(0, 0, "inset"), -1);
 }
 
+TEST(CellArenaTest, Milestone9_PixelChoiceReadsOneScene)
+{
+    auto x     = ExprNode::var("x");
+    auto is    = [&](int c) { return PredNode::compare(CmpOp::Eq, ExprNode::get(x, "color"), ExprNode::litInt(c)); };
+    auto paint = [&](int c) { return OpNode::set(x, "color", ExprNode::litInt(c)); };
+    auto op    = OpNode::forEach("x", { "Pixel", nullptr }, OpNode::if_(is(1), paint(2), OpNode::if_(is(2), paint(1))));
+    op->refreshScene = true;
+    OpProgram p { op, ParseMode::Parts4, 0 };
+    CellArena a;
+    auto rec = reconstructProgramFromArena(a, materializeProgramInArena(a, p));
+    EXPECT_EQ(programToJson(rec), programToJson(p));
+    EXPECT_EQ(replayGridProgramJson(programToJson(rec), { { 1, 2, 0 }, { 3, 1, 2 } }), (GridData { { 2, 1, 0 }, { 3, 2, 1 } }));
+}
+
+TEST(CellArenaTest, Milestone9_CoverOrdersOverlappingRules)
+{
+    auto pair = [](int w, std::vector<std::array<int, 4>> bars) {
+        GridData x(9, std::vector<int>(static_cast<size_t>(w))), y = x;
+        for (auto [row, col, length, color] : bars)
+            for (int i = col; i < col + length; ++i) {
+                x[static_cast<size_t>(row)][static_cast<size_t>(i)] = color;
+                y[static_cast<size_t>(row)][static_cast<size_t>(i)] = color == 2 ? 7 : length == 3 ? 4 : 6;
+            }
+        return std::make_pair(x, y);
+    };
+    GridPairs train {
+        pair(8, { { 0, 1, 3, 2 }, { 2, 0, 2, 2 }, { 4, 2, 3, 3 }, { 6, 4, 2, 5 }, { 8, 1, 4, 3 } }),
+        pair(9, { { 1, 0, 2, 2 }, { 3, 3, 3, 5 }, { 5, 5, 3, 2 }, { 7, 1, 4, 5 } }),
+        pair(10, { { 0, 5, 4, 3 }, { 2, 2, 3, 2 }, { 4, 1, 3, 3 }, { 6, 6, 4, 2 }, { 8, 3, 2, 5 } }),
+        pair(8, { { 1, 2, 4, 5 }, { 3, 0, 3, 2 }, { 5, 4, 3, 5 }, { 7, 1, 2, 3 } }),
+    };
+    auto [input, expected] = pair(11, { { 0, 0, 3, 3 }, { 2, 6, 3, 2 }, { 4, 2, 4, 5 }, { 6, 7, 2, 2 }, { 8, 1, 2, 3 } });
+    auto result            = synthesizePrograms(train, {});
+    ASSERT_FALSE(result.empty());
+    EXPECT_EQ(replayGridProgramJson(programToJson(result.front().program), input), expected) << result.front().dsl;
+    EXPECT_NE(result.front().dsl.find("ELSE"), std::string::npos) << result.front().dsl;
+}
+
+TEST(CellArenaTest, Milestone9_BlackIsTheSecondBackground)
+{
+    GridPairs train {
+        { { { 2, 2, 2, 0, 2 }, { 2, 2, 0, 0, 0 }, { 2, 2, 0, 2, 0 }, { 0, 0, 0, 0, 0 }, { 0, 2, 0, 2, 2 } },
+          { { 2, 2, 2, 0, 1 }, { 2, 2, 0, 0, 0 }, { 2, 2, 0, 1, 0 }, { 0, 0, 0, 0, 0 }, { 0, 1, 0, 2, 2 } } },
+        { { { 2, 0, 2, 2, 2 }, { 0, 0, 2, 2, 2 }, { 2, 0, 2, 2, 2 }, { 0, 0, 0, 0, 0 }, { 2, 0, 2, 2, 0 } },
+          { { 1, 0, 2, 2, 2 }, { 0, 0, 2, 2, 2 }, { 1, 0, 2, 2, 2 }, { 0, 0, 0, 0, 0 }, { 1, 0, 2, 2, 0 } } },
+        { { { 2, 2, 2, 2, 0 }, { 2, 2, 2, 0, 0 }, { 0, 0, 0, 0, 2 }, { 2, 2, 0, 0, 0 }, { 2, 2, 0, 2, 0 } },
+          { { 2, 2, 2, 2, 0 }, { 2, 2, 2, 0, 0 }, { 0, 0, 0, 0, 1 }, { 2, 2, 0, 0, 0 }, { 2, 2, 0, 1, 0 } } },
+    };
+    GridData input = { { 0, 2, 0, 2, 2 }, { 0, 0, 0, 2, 2 }, { 2, 2, 0, 0, 0 }, { 2, 2, 0, 2, 0 }, { 2, 2, 0, 0, 0 } }, expected = { { 0, 1, 0, 2, 2 }, { 0, 0, 0, 2, 2 }, { 2, 2, 0, 0, 0 }, { 2, 2, 0, 1, 0 }, { 2, 2, 0, 0, 0 } };
+    SynthTelemetry tel;
+    auto result = synthesizePrograms(train, {}, &tel);
+    ASSERT_FALSE(result.empty()) << tel.bestProgram;
+    EXPECT_EQ(tel.background, 0) << result.front().dsl;
+    EXPECT_EQ(result.front().program.forcedBg, 0);
+    EXPECT_EQ(replayGridProgramJson(programToJson(result.front().program), input), expected) << result.front().dsl;
+}
+
 TEST(CellArenaTest, Milestone7_CanvasLearnsASelfSimilarPattern)
 {
     auto pair = [](GridData x) {

@@ -250,50 +250,48 @@ void explainColors(Board& board, const std::string& type, const Emit& emit)
             demos.insert(rows.cells[i].demo);
         return demos.size() >= board.support;
     };
-    std::vector<std::pair<OpPtr, std::vector<size_t>>> rules;
+    std::vector<ExprPtr> sources;
+    std::vector<std::vector<char>> wrongs;
     std::set<std::pair<std::vector<size_t>, std::vector<size_t>>> seen;
     auto cover = [&](const std::vector<ExprPtr>& values, const std::vector<int64_t>& column, int limit) -> std::vector<PredPtr> {
         std::vector<size_t> pos, neg;
-        for (size_t i = 0; i < rows.size(); ++i)
-            if (rows.wrong(i, column[i]))
+        std::vector<char> wrong;
+        for (size_t i = 0; i < rows.size(); ++i) {
+            wrong.push_back(rows.wrong(i, column[i]));
+            if (wrong.back())
                 neg.push_back(i);
             else if (rows.changed(i))
                 pos.push_back(i);
+        }
         if (values.empty() || !wide(pos) || !seen.emplace(pos, neg).second)
             return {};
+        sources.push_back(values.front());
+        wrongs.push_back(std::move(wrong));
         auto sels = induceSelectors(rows.table, pos, neg, limit, pixel || (pos.size() < changed.size() && values.front()->kind != ExprKind::LitInt));
         for (auto& value : values)
             for (auto& sel : sels)
                 emit(nullptr, paint(type, sel, value));
-        if (!sels.empty())
-            rules.emplace_back(paint(type, sels.front(), values.front()), pos);
-        else
+        if (sels.empty())
             for (auto& [sel, part] : partialSelectors(rows.table, pos, neg, 2))
-                if (wide(part)) {
+                if (wide(part))
                     emit(nullptr, paint(type, sel, values.front()));
-                    rules.emplace_back(paint(type, sel, values.front()), part);
-                }
         return sels;
     };
     auto combine = [&]() {
-        std::vector<OpPtr> steps;
-        std::set<size_t> covered;
-        while (steps.size() < 4) {
-            size_t best = 0, gain = 0;
-            for (size_t r = 0; r < rules.size(); ++r) {
-                auto fresh = static_cast<size_t>(std::count_if(rules[r].second.begin(), rules[r].second.end(), [&](size_t i) { return !covered.contains(i); }));
-                if (fresh > gain)
-                    best = r, gain = fresh;
-            }
-            if (!gain)
-                break;
-            if (!steps.empty())
-                steps.back()->refreshScene = false;
-            steps.push_back(std::make_shared<OpNode>(*rules[best].first));
-            covered.insert(rules[best].second.begin(), rules[best].second.end());
+        std::vector<char> moved;
+        for (size_t i = 0; i < rows.size(); ++i)
+            moved.push_back(rows.changed(i));
+        auto list = orderedCover(rows.table, wrongs, moved, board.support, 5, pixel);
+        if (list.size() < 2)
+            return;
+        OpPtr chain;
+        for (auto rule = list.rbegin(); rule != list.rend(); ++rule) {
+            auto set = O::set(x, "color", sources[rule->source]);
+            chain    = rule->where ? O::if_(rule->where, set, chain) : set;
         }
-        if (steps.size() > 1)
-            emit(nullptr, combineSteps(steps));
+        auto op          = O::forEach("x", { type, nullptr }, chain);
+        op->refreshScene = true;
+        emit(nullptr, op);
     };
 
     if (colors.size() <= 6)
@@ -310,23 +308,23 @@ void explainColors(Board& board, const std::string& type, const Emit& emit)
             column.push_back(evaluateExpr(*c.arena, value, "x", c.id).asInt(kNoValue));
         cover({ value }, column, 2);
     }
-    std::vector<std::tuple<size_t, double, ExprPtr, const std::vector<int64_t>*>> sources;
+    std::vector<std::tuple<size_t, double, ExprPtr, const std::vector<int64_t>*>> offers;
     auto offer = [&](const Term& term, const std::vector<int64_t>& column) {
         size_t right = 0;
         for (size_t k = 0; k < changed.size(); ++k)
             right += column[changed[k]] == goals[k];
         if (right)
-            sources.emplace_back(right, term.cost, term.expr, &column);
+            offers.emplace_back(right, term.cost, term.expr, &column);
     };
     for (size_t t = 0; t < rows.table.terms.size(); ++t)
         if (rows.table.terms[t].type == SlotType::Color)
             offer(rows.table.terms[t], rows.table.values[t]);
     for (size_t s = 0; s < rows.table.sceneColors.size(); ++s)
         offer(rows.table.sceneColors[s], rows.table.sceneValues[s]);
-    std::stable_sort(sources.begin(), sources.end(), [](auto& a, auto& b) { return std::get<0>(a) != std::get<0>(b) ? std::get<0>(a) > std::get<0>(b) : std::get<1>(a) < std::get<1>(b); });
-    if (sources.size() > 24)
-        sources.resize(24);
-    for (auto& [_, cost, value, column] : sources)
+    std::stable_sort(offers.begin(), offers.end(), [](auto& a, auto& b) { return std::get<0>(a) != std::get<0>(b) ? std::get<0>(a) > std::get<0>(b) : std::get<1>(a) < std::get<1>(b); });
+    if (offers.size() > 24)
+        offers.resize(24);
+    for (auto& [_, cost, value, column] : offers)
         cover({ value }, *column, 1);
     combine();
     if (pixel)

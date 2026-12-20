@@ -828,6 +828,90 @@ std::vector<std::pair<PredPtr, std::vector<size_t>>> partialSelectors(const Cell
     return out;
 }
 
+std::vector<CoverRule> orderedCover(const CellTable& table, const std::vector<std::vector<char>>& wrong, const std::vector<char>& changed, size_t support, size_t limit, bool rejectChance)
+{
+    using Mask   = std::vector<uint64_t>;
+    auto& index  = atomsOf(table);
+    size_t words = index.words, n = table.cells.size();
+    auto maskOf = [&](auto&& holds) {
+        Mask m(words);
+        for (size_t i = 0; i < n; ++i)
+            if (holds(i))
+                m[i / 64] |= uint64_t { 1 } << (i % 64);
+        return m;
+    };
+    std::vector<Mask> bad, demos;
+    for (auto& w : wrong)
+        bad.push_back(maskOf([&](size_t i) { return w[i] != 0; }));
+    for (size_t d = 0, i = 0; i < n; ++d) {
+        demos.push_back(maskOf([&](size_t k) { return table.cells[k].demo == d; }));
+        while (i < n && table.cells[i].demo <= d)
+            ++i;
+    }
+    Mask open = maskOf([](size_t) { return true; }), todo = maskOf([&](size_t i) { return changed[i] != 0; });
+    const Mask all = open;
+    std::vector<CoverRule> out;
+    while (out.size() < limit) {
+        struct
+        {
+            size_t source = 0, atom = SIZE_MAX;
+            int gain    = 0;
+            double cost = 0;
+            PredPtr where;
+            Mask bits;
+        } best;
+        for (size_t s = 0; s < bad.size(); ++s) {
+            auto offer = [&](const uint64_t* bits, double cost) {
+                int gain = 0;
+                for (size_t w = 0; w < words; ++w) {
+                    if (bits[w] & open[w] & bad[s][w])
+                        return false;
+                    gain += std::popcount(bits[w] & todo[w]);
+                }
+                if (gain == 0 || gain < best.gain || (gain == best.gain && cost >= best.cost))
+                    return false;
+                size_t seen = 0;
+                for (auto& d : demos) {
+                    uint64_t any = 0;
+                    for (size_t w = 0; w < words; ++w)
+                        any |= bits[w] & todo[w] & d[w];
+                    seen += any != 0;
+                }
+                if (seen < support)
+                    return false;
+                if (rejectChance && bits != all.data()) {
+                    int against = 0;
+                    for (size_t w = 0; w < words; ++w)
+                        against += std::popcount(open[w] & bad[s][w]);
+                    double k = gain, m = gain + against;
+                    if ((std::lgamma(m + 1) - std::lgamma(k + 1) - std::lgamma(m - k + 1)) / std::log(2.0) <= std::log2(1.0 + static_cast<double>(index.atoms.size() * bad.size())))
+                        return false;
+                }
+                best.source = s;
+                best.gain   = gain;
+                best.cost   = cost;
+                best.bits.assign(bits, bits + words);
+                return true;
+            };
+            if (offer(all.data(), 0))
+                best.atom = SIZE_MAX;
+            for (size_t a = 0; a < index.atoms.size(); ++a)
+                if (offer(index.bits.data() + a * words, index.atoms[a].cost))
+                    best.atom = a;
+        }
+        if (!best.gain)
+            break;
+        out.push_back({ best.source, best.atom == SIZE_MAX ? nullptr : atomPred(table, index.atoms[best.atom]) });
+        for (size_t w = 0; w < words; ++w) {
+            open[w] &= ~best.bits[w];
+            todo[w] &= ~best.bits[w];
+        }
+        if (std::all_of(todo.begin(), todo.end(), [](uint64_t w) { return !w; }))
+            break;
+    }
+    return out;
+}
+
 std::vector<ExprPtr> solveCellValues(std::string_view type, const std::string& var, const std::vector<CellRef>& cells, const std::vector<int64_t>& goal, int limit, InductionStats* stats)
 {
     std::vector<size_t> rows(cells.size());

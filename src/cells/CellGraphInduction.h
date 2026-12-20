@@ -126,6 +126,12 @@ const AtomMasks& atomsOf(const CellTable& table);
 PredPtr atomPred(const CellTable& table, const Atom& atom);
 std::vector<PredPtr> induceSelectors(const CellTable& table, const std::vector<size_t>& pos, const std::vector<size_t>& neg, int limit, bool rejectChance = false);
 std::vector<PredPtr> induceSelectors(std::string_view type, const std::string& var, const std::vector<CellRef>& pos, const std::vector<CellRef>& neg, int limit, InductionStats* stats = nullptr);
+struct CoverRule
+{
+    size_t source = 0;
+    PredPtr where;
+};
+std::vector<CoverRule> orderedCover(const CellTable& table, const std::vector<std::vector<char>>& wrong, const std::vector<char>& changed, size_t support, size_t limit, bool rejectChance);
 std::vector<std::pair<PredPtr, std::vector<size_t>>> partialSelectors(const CellTable& table, const std::vector<size_t>& pos, const std::vector<size_t>& neg, int limit);
 std::vector<PredPtr> extremalSelectors(const std::vector<const CellArena*>& scenes, std::string_view type, const std::string& var);
 std::vector<ExprPtr> solveCellValues(const CellTable& table, const std::vector<size_t>& rows, const std::vector<int64_t>& goal, int limit, InductionStats* stats = nullptr);

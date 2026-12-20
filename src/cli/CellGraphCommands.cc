@@ -96,7 +96,8 @@ void addCellGraphCommands(CLI::App& app)
             }
             for (auto& task : tasks) {
                 auto t0    = std::chrono::steady_clock::now();
-                auto cands = synthesizePrograms(task.train, cfg);
+                SynthTelemetry tel;
+                auto cands = synthesizePrograms(task.train, cfg, &tel);
                 std::vector<GridData> distinct;
                 std::string verdict = cands.empty() ? "none" : "wrong";
                 for (auto& c : cands) {
@@ -114,7 +115,7 @@ void addCellGraphCommands(CLI::App& app)
                 auto& counts = byFamily[task.family];
                 ++counts[verdict == "correct" ? 0 : verdict == "wrong" ? 1 : 2];
                 nlohmann::json rec { { "family", task.family }, { "arm", synthArmName(cfg.arm) }, { "test", verdict }, { "truth", task.truth },
-                                     { "program", cands.empty() ? "" : cands.front().dsl },
+                                     { "program", cands.empty() ? "" : cands.front().dsl }, { "best_error", tel.bestError }, { "best_program", tel.bestProgram }, { "background", tel.background }, { "start_error", tel.startError }, { "states", tel.statesExpanded },
                                      { "ms", std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count() } };
                 std::cout << rec.dump() << std::endl;
             }

@@ -2331,10 +2331,16 @@ bool evalPred(CellArena& arena, const PredPtr& p, const BindMap& vars)
     return false;
 }
 
+bool setsColorOf(const OpPtr& op, const std::string& var)
+{
+    if (op && op->kind == OpKind::If)
+        return setsColorOf(op->body, var) && (!op->alt || setsColorOf(op->alt, var));
+    return op && op->kind == OpKind::SetSlot && op->name == "color" && op->e1 && op->e1->kind == ExprKind::VarRef && op->e1->name == var;
+}
+
 bool writesOwnPixel(const OpPtr& op)
 {
-    return op && op->kind == OpKind::For && op->query.typeName == "Pixel" && op->order.kind != OrderKind::Sequential && op->order.kind != OrderKind::SequentialDesc
-        && op->body && op->body->kind == OpKind::SetSlot && op->body->e1 && op->body->e1->kind == ExprKind::VarRef && op->body->e1->name == op->name;
+    return op && op->kind == OpKind::For && op->query.typeName == "Pixel" && op->order.kind != OrderKind::Sequential && op->order.kind != OrderKind::SequentialDesc && setsColorOf(op->body, op->name);
 }
 
 bool reparseScene(CellArena& arena)
@@ -2897,20 +2903,24 @@ bool execOp(CellArena& arena, const OpPtr& op, const BindMap& vars, int& ticksLe
             arena.stopTrackWrites();
 
         if (writesOwnPixel(op) && !collector) {
-            SlotId slot = arena.internSlot(op->body->name);
-            std::vector<Val> values;
+            SlotId slot = arena.internSlot("color");
+            std::vector<std::pair<CellId, Val>> writes;
             for (CellId c : items) {
-                sub[op->name] = Val::makeRef(c);
-                if (--ticksLeft > 0 && !arena.isInputCell(c))
-                    values.push_back(evalExpr(arena, op->body->e2, sub));
-                if (values.empty() || values.back().isEmpty() || ticksLeft <= 0 || arena.isInputCell(c)) {
+                sub[op->name]  = Val::makeRef(c);
+                const auto* at = op->body.get();
+                while (at && at->kind == OpKind::If)
+                    at = evalPred(arena, at->cond, sub) ? at->body.get() : at->alt.get();
+                bool alive = --ticksLeft > 0 && !arena.isInputCell(c);
+                if (alive && at)
+                    writes.emplace_back(c, evalExpr(arena, at->e2, sub));
+                if (!alive || (at && writes.back().second.isEmpty())) {
                     if (outerTrack) arena.resumeTrackWrites(std::move(outerWrites));
                     return false;
                 }
             }
             if (outerTrack) arena.resumeTrackWrites(std::move(outerWrites));
-            for (size_t i = 0; i < items.size(); ++i)
-                arena.set(items[i], slot, std::move(values[i]));
+            for (auto& [cell, value] : writes)
+                arena.set(cell, slot, std::move(value));
             return !op->refreshScene || reparseScene(arena);
         }
 

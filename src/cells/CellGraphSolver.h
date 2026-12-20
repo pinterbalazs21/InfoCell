@@ -81,6 +81,8 @@ struct SynthTelemetry
     int slackSteps        = 0;
     double startError     = -1;
     double bestError      = -1;
+    std::string bestProgram;
+    int background = -1;
     std::vector<OpProgram> frames;
     InductionStats induction;
     std::vector<FoldFit> foldFits;
