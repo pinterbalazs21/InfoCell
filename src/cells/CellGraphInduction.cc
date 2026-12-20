@@ -343,8 +343,11 @@ std::vector<TypedSlot> discoverSchema(const std::vector<const CellArena*>& scene
     if (scenes.empty())
         return out;
     std::set<std::string> seen;
+    bool linked = type == "Pixel" && std::all_of(scenes.begin(), scenes.end(), [](const CellArena* a) { return a->sourceOf(a->activeScene()) != kNullCell; });
     for (auto& d : scenes.front()->declaredSlots(type)) {
         seen.insert(d.slot);
+        if (!linked && CellArena::isLinkSlot(d.slot) && type == "Pixel")
+            continue;
         if (d.type != SlotType::Hidden && d.type != SlotType::Unknown)
             out.push_back({ d.slot, d.type, d.target });
     }
@@ -628,9 +631,16 @@ std::vector<PredPtr> induceSelectors(const CellTable& table, const std::vector<s
                 relate(E::get(v, schema[a].slot), table.links[a], E::get(v, schema[b].slot), table.links[b]);
 
     std::vector<size_t> related;
-    int colors = 0, numbers = 0;
+    auto linkColor = [&](size_t t) {
+        auto& e = terms[t].expr;
+        return e->kind == ExprKind::GetSlot && e->name == "color" && e->lhs->kind == ExprKind::GetSlot && CellArena::isLinkSlot(e->lhs->name);
+    };
     for (size_t t = 0; t < terms.size(); ++t)
-        if (terms[t].depth <= 2 && terms[t].expr->kind == ExprKind::GetSlot && (isNumeric(terms[t].type) || terms[t].type == SlotType::Color) && ++(terms[t].type == SlotType::Color ? colors : numbers) <= 24)
+        if (linkColor(t))
+            related.push_back(t);
+    int colors = static_cast<int>(related.size()), numbers = 0;
+    for (size_t t = 0; t < terms.size(); ++t)
+        if (terms[t].depth <= 2 && terms[t].expr->kind == ExprKind::GetSlot && !linkColor(t) && (isNumeric(terms[t].type) || terms[t].type == SlotType::Color) && ++(terms[t].type == SlotType::Color ? colors : numbers) <= 24)
             related.push_back(t);
     for (size_t i = 0; i < related.size(); ++i) {
         auto& a = terms[related[i]];
@@ -867,6 +877,60 @@ std::vector<ExprPtr> solveSceneValues(const std::vector<const CellArena*>& scene
         ++stats->solved;
     if (static_cast<int>(out.size()) > limit)
         out.resize(static_cast<size_t>(limit));
+    return out;
+}
+
+std::vector<ExprPtr> solveSizes(const std::vector<const CellArena*>& scenes, const std::vector<int64_t>& goal, const std::string& axis, int limit, InductionStats* stats)
+{
+    if (scenes.empty() || scenes.size() != goal.size())
+        return {};
+    std::vector<std::pair<double, ExprPtr>> found;
+    auto add      = [&](ExprPtr e, double prior = 0) { found.emplace_back(exprCostOf(e) + prior, e); };
+    bool constant = std::all_of(goal.begin(), goal.end(), [&](int64_t g) { return g == goal.front(); });
+    if (constant)
+        add(E::litInt(goal.front()));
+    std::vector<std::pair<ExprPtr, std::vector<int64_t>>> sizes;
+    for (auto& t : sceneTerms(scenes, QueryScope::ActiveScene))
+        if (isNumeric(t.type) && (!constant || (t.expr->kind == ExprKind::GetSlot && t.expr->name == axis)))
+            sizes.emplace_back(t.expr, evaluateScenes(t, scenes));
+    auto fits = [&](auto f) {
+        for (size_t i = 0; i < goal.size(); ++i)
+            if (f(i) != goal[i])
+                return false;
+        return true;
+    };
+    for (auto& [e, v] : sizes) {
+        if (std::find(v.begin(), v.end(), kNoValue) != v.end())
+            continue;
+        int64_t g = goal.front(), x = v.front();
+        double prior = e->kind != ExprKind::GetSlot ? 2 : e->name == axis ? 0 : 0.5;
+        if (v == goal)
+            add(e, prior);
+        else if (x > 0 && g > x && g % x == 0 && fits([&](size_t i) { return v[i] * (g / x); }))
+            add(E::binary(ArithOp::Mul, e, E::litInt(g / x)), prior);
+        else if (g > 0 && x > g && x % g == 0 && fits([&](size_t i) { return v[i] % (x / g) ? -1 : v[i] / (x / g); }))
+            add(E::binary(ArithOp::Div, e, E::litInt(x / g)), prior);
+        else if (fits([&](size_t i) { return v[i] + g - x; }))
+            add(g > x ? E::binary(ArithOp::Add, e, E::litInt(g - x)) : E::binary(ArithOp::Sub, e, E::litInt(x - g)), prior);
+    }
+    if (found.empty())
+        for (auto& e : solveSceneValues(scenes, goal, QueryScope::ActiveScene, nullptr, limit, stats))
+            add(e);
+    if (found.empty())
+        for (size_t a = 0; a < sizes.size(); ++a)
+            for (size_t b = 0; b < sizes.size(); ++b)
+                for (auto op : { ArithOp::Add, ArithOp::Sub, ArithOp::Mul }) {
+                    if (a == b || (op != ArithOp::Sub && b < a))
+                        continue;
+                    auto &x = sizes[a].second, &y = sizes[b].second;
+                    if (fits([&](size_t i) { return x[i] == kNoValue || y[i] == kNoValue ? -1 : op == ArithOp::Add ? x[i] + y[i] : op == ArithOp::Sub ? x[i] - y[i] : x[i] * y[i]; }))
+                        add(E::binary(op, sizes[a].first, sizes[b].first));
+                }
+    std::stable_sort(found.begin(), found.end(), [](auto& a, auto& b) { return a.first < b.first; });
+    std::vector<ExprPtr> out;
+    for (auto& [_, e] : found)
+        if (static_cast<int>(out.size()) < limit)
+            out.push_back(e);
     return out;
 }
 

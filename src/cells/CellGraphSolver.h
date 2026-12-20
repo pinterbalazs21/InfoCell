@@ -79,6 +79,9 @@ struct SynthTelemetry
     int64_t replayUs      = 0;
     int projectedIslands  = 0;
     int slackSteps        = 0;
+    double startError     = -1;
+    double bestError      = -1;
+    std::vector<OpProgram> frames;
     InductionStats induction;
     std::vector<FoldFit> foldFits;
 };

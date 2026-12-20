@@ -269,6 +269,9 @@ public:
     CellId loadGrid(const GridData& g, ParseMode mode = ParseMode::Parts4, bool enrich = true, int forcedBg = -1);
     void preserveInput();
     bool isInputCell(CellId id) const;
+    CellId sourceOf(CellId gridCell) const { return get(gridCell, m_sSource).asRef(); }
+    void linkSource(CellId source);
+    static bool isLinkSlot(std::string_view slot);
     void trackWrites()
     {
         m_trackWrites = true;
@@ -329,6 +332,7 @@ private:
 
     static constexpr size_t kPixelRefs   = 11;
     static constexpr size_t kPixelColors = 12;
+    static constexpr size_t kPixelLinks  = 8;
 
     struct PixelRelations
     {
@@ -345,8 +349,10 @@ private:
     TypeBuckets& mutableTypeBuckets();
     int bridgeSlotIndex(SlotId s) const;
     void ensureBridgeCache(CellId gridCell) const;
-    void ensurePixelRelations(CellId gridCell) const;
+    const PixelRelations& ensurePixelRelations(CellId gridCell) const;
     Val pixelRelation(CellId pixel, SlotId s) const;
+    Val pixelLink(CellId pixel, size_t link) const;
+    const std::vector<CellId>& itemsOf(CellId c, SlotId s) const;
 
     std::shared_ptr<SymbolTable> m_symbols;
     std::vector<std::shared_ptr<Page>> m_pages;
@@ -363,9 +369,12 @@ private:
     bool m_journaling = false;
     std::vector<UndoEntry> m_journal;
     mutable std::shared_ptr<const BridgeCache> m_bridgeCache;
-    mutable std::shared_ptr<const PixelRelations> m_pixelRelations;
+    mutable std::array<std::shared_ptr<const PixelRelations>, 2> m_pixelRelations;
     std::array<SlotId, kPixelRefs> m_sPixelRefs {};
     std::array<SlotId, kPixelColors> m_sPixelColors {};
+    std::array<SlotId, kPixelLinks> m_sPixelLinks {};
+    SlotId m_sSource         = kNullSlot;
+    SlotId m_sPixels         = kNullSlot;
     TypeId m_tPixel          = kNullType;
     SlotId m_sColor          = kNullSlot;
     SlotId m_sIndex          = kNullSlot;
@@ -515,7 +524,8 @@ enum class OpKind : uint8_t
     StringReplace,
     OverlayPanels,
     StampAtAnchor,
-    FillRegionFromSeed
+    FillRegionFromSeed,
+    Canvas
 };
 
 enum class Reduction : uint8_t
@@ -575,6 +585,7 @@ struct OpNode
     static OpPtr overlayPanels(Reduction reduction, int transparentBg = -1, int outputBg = -1, OverlapPolicy overlap = OverlapPolicy::First);
     static OpPtr stampAtAnchor(ExprPtr tmpl, ExprPtr color, bool eraseSource = false);
     static OpPtr fillRegionFromSeed(PredPtr wall, bool enclosedOnly);
+    static OpPtr canvas(ExprPtr width, ExprPtr height, ExprPtr fill);
     static OpPtr strAppend(ExprPtr chExpr);
     static OpPtr strReplace(std::string pat, std::string repl);
 };

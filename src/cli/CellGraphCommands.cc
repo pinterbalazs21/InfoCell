@@ -57,7 +57,7 @@ void addCellGraphCommands(CLI::App& app)
     cmd->add_flag("--ungated", ungated, "Report programs that fit every demo without the leave-one-out gate");
     cmd->add_option("--recovery", recovery, "Generated program-recovery tasks per family");
     cmd->add_option("--seed", seed, "Seed for --recovery");
-    cmd->add_option("--split", recoverySplit, "Recovery families: dev or validation");
+    cmd->add_option("--split", recoverySplit, "Recovery families: dev, validation, or depth (1 to 4 combined rules on the inputs in --data)");
 
     cmd->callback([]() {
         using namespace infocell::cells::graph;
@@ -73,7 +73,28 @@ void addCellGraphCommands(CLI::App& app)
             cfg.beam       = beam;
             cfg.verifyLopo = !ungated;
             std::map<std::string, std::array<int, 3>> byFamily;
-            for (auto& task : generateRecoveryTasks(recovery, seed, recoverySplit == "validation")) {
+            std::vector<RecoveryTask> tasks;
+            if (recoverySplit == "depth") {
+                std::vector<std::filesystem::path> files;
+                for (const auto& entry : std::filesystem::directory_iterator(dataFolder))
+                    if (entry.path().extension() == ".json")
+                        files.push_back(entry.path());
+                std::sort(files.begin(), files.end());
+                std::vector<std::vector<GridData>> scenes;
+                for (const auto& f : files) {
+                    std::ifstream in(f);
+                    auto task   = nlohmann::json::parse(in);
+                    auto& grids = scenes.emplace_back();
+                    for (auto part : { "train", "test" })
+                        for (const auto& p : task.at(part))
+                            if (auto g = p.at("input").get<GridData>(); g.size() * g.front().size() <= 256)
+                                grids.push_back(std::move(g));
+                }
+                tasks = generateDepthTasks(scenes, recovery, 4, seed);
+            } else {
+                tasks = generateRecoveryTasks(recovery, seed, recoverySplit == "validation");
+            }
+            for (auto& task : tasks) {
                 auto t0    = std::chrono::steady_clock::now();
                 auto cands = synthesizePrograms(task.train, cfg);
                 std::vector<GridData> distinct;
@@ -184,6 +205,18 @@ void addCellGraphCommands(CLI::App& app)
                         }
                     }
 
+                    rec["start_error"] = tel.startError;
+                    rec["best_error"]  = tel.bestError;
+                    if (!tel.frames.empty()) {
+                        std::string size = "right";
+                        for (const auto& tp : task.at("test")) {
+                            auto g = predictWithArm(tel.frames.front(), tp.at("input").get<GridData>(), SynthArm::ArmD_DemandObligations);
+                            auto y = tp.at("output").get<GridData>();
+                            if (!g || g->size() != y.size() || g->front().size() != y.front().size())
+                                size = "wrong";
+                        }
+                        rec["size"] = size;
+                    }
                     rec["candidates_generated"] = tel.candidatesGenerated;
                     rec["states_expanded"]      = tel.statesExpanded;
                     rec["peak_arena_cells"]     = tel.peakArenaCells;

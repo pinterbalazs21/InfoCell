@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import statistics
 import subprocess
 import time
 from collections import Counter
@@ -29,6 +30,11 @@ def split(mode):
         new.sort(key=lambda t: hashlib.sha256(f"arc2-holdout:{t}".encode()).hexdigest())
         assert len(new) == 609
         return new[:200], ARC2 / "training"
+    if mode == "holdout":
+        used = set(split("dev")[0]) | set(split("sealed")[0]) | set(ids_in(ARC1))
+        ids = [t for t in ids_in(ARC2 / "training") if t not in used]
+        assert len(ids) == 134
+        return ids, ARC2 / "training"
     if mode == "arc1":
         return ids_in(ARC1), ARC1
     if mode == "arc2":
@@ -53,6 +59,11 @@ def run_batch(folder, part, arm, budget, matched=False):
     if Counter(r["task"] for r in rows) != Counter(part):
         raise RuntimeError(f"incomplete batch: got {len(rows)} != {len(part)}: {out.stderr}")
     return rows
+
+
+def explained(rows):
+    values = [1 - r["best_error"] / r["start_error"] for r in rows if r["test"] != "correct" and r.get("start_error", 0) > 0]
+    return round(statistics.median(values), 3) if values else 0.0
 
 
 def run_arm(mode, arm, budget, workers, chunk, matched=False):
@@ -82,6 +93,8 @@ def run_arm(mode, arm, budget, workers, chunk, matched=False):
             "lopo_top1", "lopo_pass2", "lopo_coverage", "budget_exhausted",
             "page_detaches", "parse_us", "select_us", "branch_us", "hash_us", "replay_us"
         )},
+        "size": dict(Counter(r["size"] for r in rows if "size" in r)),
+        "median_explained": explained(rows),
         "candidates": sum(r.get("candidates_generated", 0) for r in rows),
         "states": sum(r.get("states_expanded", 0) for r in rows),
         "bindings_consumed": sum(r.get("bindings_consumed", 0) for r in rows),
@@ -117,9 +130,25 @@ def run_arm(mode, arm, budget, workers, chunk, matched=False):
     return summary
 
 
+def run_depth(arm, workers, per_depth, seeds):
+    def one(seed):
+        out = subprocess.run([CLI, "cellgraph", "--recovery", str(per_depth), "--split", "depth", "-d", str(ARC1), "--arm", arm, "--seed", str(seed)], check=True, capture_output=True, text=True)
+        return [json.loads(line) for line in out.stdout.splitlines() if line.startswith("{")][:-1]
+
+    t0 = time.time()
+    with concurrent.futures.ThreadPoolExecutor(workers) as ex:
+        rows = [r for part in ex.map(one, range(1, seeds + 1)) for r in part]
+    summary = {"mode": "depth", "arm": arm, "sec": round(time.time() - t0, 2), "cpu_ms": sum(r["ms"] for r in rows)}
+    for depth in sorted({r["family"] for r in rows}):
+        summary[depth] = dict(Counter(r["test"] for r in rows if r["family"] == depth))
+    print(json.dumps(summary), flush=True)
+    (ROOT / "build" / f"cellgraph-depth-arm{arm}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    return summary
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["dev", "sealed", "arc1", "arc2", "official"])
+    ap.add_argument("mode", choices=["dev", "sealed", "holdout", "arc1", "arc2", "official", "depth"])
     ap.add_argument("--arms", nargs="+", default=["A", "B", "C", "D"])
     ap.add_argument("--budget", type=int, default=64)
     ap.add_argument("--workers", type=int, default=14)
@@ -127,6 +156,9 @@ def main():
     ap.add_argument("--matched-maps", action="store_true")
     a = ap.parse_args()
     for arm in a.arms:
+        if a.mode == "depth":
+            run_depth(arm, a.workers, 5, 28)
+            continue
         run_arm(a.mode, arm, a.budget, a.workers, a.chunk, a.matched_maps)
 
 

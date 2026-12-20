@@ -2,6 +2,7 @@
 
 #include <functional>
 #include <random>
+#include <set>
 
 namespace infocell::cells::graph {
 
@@ -205,6 +206,99 @@ std::vector<RecoveryTask> generateRecoveryTasks(int perFamily, uint32_t seed, bo
             ++made;
         }
     }
+    return out;
+}
+
+namespace {
+
+struct Rule
+{
+    std::string name;
+    OpPtr op;
+};
+
+Rule sampleRule(std::mt19937& rng, const std::vector<int>& colors, bool last)
+{
+    auto x       = E::var("x");
+    auto literal = [&] { return pick(rng, 1, 9); };
+    auto some    = [&] { return colors[static_cast<size_t>(pick(rng, 0, static_cast<int>(colors.size()) - 1))]; };
+    auto over    = [&](const char* type, PredPtr sel, int color) {
+        auto op          = O::forEach("x", { type, std::move(sel) }, O::set(x, "color", E::litInt(color)));
+        op->refreshScene = true;
+        return op;
+    };
+    auto is       = [&](const char* slot, bool value) { return P::compare(CmpOp::Eq, E::get(x, slot), E::litBool(value)); };
+    auto ofColor  = [&](int c) { return P::compare(CmpOp::Eq, E::get(x, "color"), E::litInt(c)); };
+    auto extreme  = [&] { return xRankIs(pick(rng, 0, 1) ? AggOp::RankDesc : AggOp::RankAsc, "area", 0); };
+    switch (pick(rng, 0, last ? 9 : 8)) {
+    case 0: return { "recolor_color", over("Object", ofColor(some()), literal()) };
+    case 1: return { "recolor_extreme", over("Object", extreme(), literal()) };
+    case 2: return { "recolor_border", over("Object", is("touchesBorder", pick(rng, 0, 1)), literal()) };
+    case 3: return { "recolor_rect", over("Object", is("isRect", pick(rng, 0, 1)), literal()) };
+    case 4: return { "fill_holes", over("Hole", nullptr, literal()) };
+    case 5: return { "delete_color", over("Object", ofColor(some()), 0) };
+    case 6: return { "delete_extreme", over("Object", extreme(), 0) };
+    case 7: return { "bridge_rows", over("Pixel", P::has(x, pick(rng, 0, 1) ? "rowBridge" : "columnBridge"), literal()) };
+    case 8: {
+        int dx = pick(rng, -2, 2), dy = dx ? 0 : pick(rng, 0, 1) * 2 - 1;
+        return { "move_color", O::forEach("o", { "Object", P::compare(CmpOp::Eq, E::get(E::var("o"), "color"), E::litInt(some())) },
+                                          O::stepObject(E::var("o"), E::litInt(dx), E::litInt(dy)), { OrderKind::Sequential, "" }) };
+    }
+    default: return { "crop_extreme", O::crop(E::unique("Object", rankIs(pick(rng, 0, 1) ? AggOp::RankDesc : AggOp::RankAsc, "area", 0))) };
+    }
+}
+
+} // namespace
+
+std::vector<RecoveryTask> generateDepthTasks(const std::vector<std::vector<GridData>>& scenes, int perDepth, int maxDepth, uint32_t seed)
+{
+    std::vector<RecoveryTask> out;
+    std::mt19937 rng(seed * 2654435761u + 41u);
+    if (scenes.empty())
+        return out;
+    for (int depth = 1; depth <= maxDepth; ++depth)
+        for (int made = 0, attempt = 0; made < perDepth && attempt < perDepth * 400; ++attempt) {
+            auto& inputs = scenes[static_cast<size_t>(pick(rng, 0, static_cast<int>(scenes.size()) - 1))];
+            if (inputs.size() < 4)
+                continue;
+            auto colors = colorsIn(inputs.front());
+            if (colors.empty())
+                continue;
+            std::vector<OpPtr> steps;
+            std::set<std::string> names;
+            std::string family = "depth" + std::to_string(depth);
+            while (static_cast<int>(steps.size()) < depth) {
+                auto rule = sampleRule(rng, colors, static_cast<int>(steps.size()) + 1 == depth);
+                if (names.insert(rule.name).second)
+                    steps.push_back(rule.op);
+            }
+            auto apply = [&](const std::vector<OpPtr>& part, const GridData& in) { return replayGridProgramJson(programToJson({ O::seq(part), ParseMode::Parts4, 0 }), in); };
+            std::vector<GridData> results;
+            for (size_t i = 0; i < 4; ++i) {
+                auto y = apply(steps, inputs[i]);
+                if (!y || y->empty() || *y == inputs[i])
+                    break;
+                results.push_back(*y);
+            }
+            if (results.size() < 4)
+                continue;
+            bool necessary = true;
+            for (size_t s = 0; s < steps.size() && necessary && depth > 1; ++s) {
+                auto rest = steps;
+                rest.erase(rest.begin() + static_cast<long>(s));
+                int changed = 0;
+                for (size_t i = 0; i < 3; ++i)
+                    changed += apply(rest, inputs[i]) != results[i];
+                necessary = changed >= 2;
+            }
+            if (!necessary)
+                continue;
+            RecoveryTask task { family, {}, inputs[3], results[3], formatProgram({ O::seq(steps), ParseMode::Parts4, 0 }) };
+            for (size_t i = 0; i < 3; ++i)
+                task.train.push_back({ inputs[i], results[i] });
+            out.push_back(std::move(task));
+            ++made;
+        }
     return out;
 }
 

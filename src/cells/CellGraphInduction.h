@@ -96,6 +96,7 @@ std::vector<PredPtr> induceSelectors(std::string_view type, const std::string& v
 std::vector<PredPtr> extremalSelectors(const std::vector<const CellArena*>& scenes, std::string_view type, const std::string& var);
 std::vector<ExprPtr> solveCellValues(std::string_view type, const std::string& var, const std::vector<CellRef>& cells, const std::vector<int64_t>& goal, int limit, InductionStats* stats = nullptr);
 std::vector<ExprPtr> solveSceneValues(const std::vector<const CellArena*>& scenes, const std::vector<int64_t>& goal, QueryScope emitScope, const std::vector<Box>* boxes, int limit, InductionStats* stats = nullptr);
+std::vector<ExprPtr> solveSizes(const std::vector<const CellArena*>& scenes, const std::vector<int64_t>& goal, const std::string& axis, int limit, InductionStats* stats = nullptr);
 std::optional<ExprPtr> solveSceneValue(const std::vector<const CellArena*>& scenes, const std::vector<int64_t>& goal, QueryScope emitScope, const std::vector<Box>* boxes, InductionStats* stats = nullptr);
 std::vector<MapSource> mapSourceCatalog(const std::vector<const CellArena*>& scenes, const std::vector<Box>* boxes);
 std::vector<MapSource> solveMapSources(const std::vector<const CellArena*>& scenes, const std::vector<std::map<int64_t, int64_t>>& required, const std::vector<Box>* boxes, InductionStats* stats = nullptr);

@@ -1074,7 +1074,7 @@ TEST(CellArenaTest, Milestone32_KernelAndDomainAdapterRegistryPartition)
 {
     int kernelCount  = 0;
     int adapterCount = 0;
-    for (int k = 0; k <= static_cast<int>(OpKind::FillRegionFromSeed); ++k) {
+    for (int k = 0; k <= static_cast<int>(OpKind::Canvas); ++k) {
         auto kind    = static_cast<OpKind>(k);
         bool isKern  = isKernelOp(kind);
         auto* ad     = findDomainAdapter(kind);
@@ -1091,7 +1091,7 @@ TEST(CellArenaTest, Milestone32_KernelAndDomainAdapterRegistryPartition)
     }
     EXPECT_EQ(kernelCount, 7);
     EXPECT_EQ(adapterCount, static_cast<int>(domainAdapters().size()));
-    EXPECT_EQ(adapterCount, 7);
+    EXPECT_EQ(adapterCount, 8);
 }
 
 TEST(CellArenaTest, Milestone32_CapabilityParityAndFilterOverlayRegression)
@@ -1328,6 +1328,40 @@ TEST(CellArenaTest, Milestone6_GrowthFollowsAMaze)
     auto [x, y] = pair(13, 12, 4);
     EXPECT_EQ(replayGridProgramJson(programToJson(programs.front().program), x), y) << programs.front().dsl;
     EXPECT_NE(programs.front().dsl.find("REPEAT"), std::string::npos) << programs.front().dsl;
+}
+
+TEST(CellArenaTest, Milestone7_CanvasLinksReachTheSource)
+{
+    CellArena a;
+    a.loadGrid({ { 1, 2 }, { 3, 4 } });
+    ASSERT_TRUE(executeProgram(a, { OpNode::canvas(ExprNode::litInt(6), ExprNode::litInt(4), ExprNode::litInt(0)) }));
+    auto color = [&](int x, int y, const char* link) {
+        auto pixel = a.get(a.activeScene(), "pixels").items[static_cast<size_t>(y * 6 + x)];
+        return a.get(a.get(pixel, link).asRef(), "color").asInt(-1);
+    };
+    EXPECT_EQ(color(2, 0, "tile"), 1);
+    EXPECT_EQ(color(2, 0, "bounce"), 2);
+    EXPECT_EQ(color(2, 0, "block"), 1);
+    EXPECT_EQ(color(3, 3, "block"), 4);
+    EXPECT_EQ(color(1, 0, "turned"), 3);
+    EXPECT_EQ(color(2, 1, "inset"), 1);
+    EXPECT_EQ(color(0, 0, "inset"), -1);
+}
+
+TEST(CellArenaTest, Milestone7_CanvasLearnsASelfSimilarPattern)
+{
+    auto pair = [](GridData x) {
+        GridData y(9, std::vector<int>(9, 0));
+        for (size_t r = 0; r < 9; ++r)
+            for (size_t c = 0; c < 9; ++c)
+                if (x[r / 3][c / 3])
+                    y[r][c] = x[r % 3][c % 3];
+        return std::make_pair(x, y);
+    };
+    auto programs = synthesizePrograms({ pair({ { 0, 7, 7 }, { 7, 7, 7 }, { 0, 7, 7 } }), pair({ { 4, 0, 4 }, { 0, 0, 0 }, { 0, 4, 0 } }), pair({ { 0, 0, 0 }, { 0, 0, 2 }, { 2, 0, 2 } }) });
+    ASSERT_FALSE(programs.empty());
+    auto [x, y] = pair({ { 6, 6, 0 }, { 6, 0, 0 }, { 0, 6, 6 } });
+    EXPECT_EQ(replayGridProgramJson(programToJson(programs.front().program), x), y) << programs.front().dsl;
 }
 
 } // namespace

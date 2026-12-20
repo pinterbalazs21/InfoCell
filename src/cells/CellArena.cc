@@ -9,6 +9,7 @@
 #include <set>
 #include <sstream>
 #include <tuple>
+#include <utility>
 
 #include "Cells.h"
 #include "Op.h"
@@ -37,6 +38,8 @@ uint64_t strHash(std::string_view s)
     }
     return h;
 }
+
+constexpr std::array<std::string_view, 8> kLinkSlots { "tile", "block", "inset", "part", "tileX", "tileY", "bounce", "turned" };
 
 int detectBackground(const GridData& g)
 {
@@ -182,7 +185,7 @@ void CellArena::initStandardSymbols()
              { "Grid", "mostFgColor", T::Color, "" }, { "Grid", "leastFgColor", T::Color, "" },
              { "Grid", "objectCount", T::Int, "" }, { "Grid", "holeCount", T::Int, "" }, { "Grid", "panelCount", T::Int, "" }, { "Grid", "pairCount", T::Int, "" },
              { "Grid", "objects", T::Set, "Object" }, { "Grid", "holes", T::Set, "Hole" }, { "Grid", "panels", T::Set, "Panel" }, { "Grid", "pairs", T::Set, "Pair" },
-             { "Grid", "pixels", T::Hidden, "Pixel" }, { "Grid", "parseMode", T::Hidden, "" }, { "Grid", "forcedBg", T::Hidden, "" },
+             { "Grid", "pixels", T::Hidden, "Pixel" }, { "Grid", "parseMode", T::Hidden, "" }, { "Grid", "source", T::Hidden, "" }, { "Grid", "forcedBg", T::Hidden, "" },
              { "Object", "color", T::Color, "" }, { "Object", "colors", T::Int, "" }, { "Object", "area", T::Int, "" },
              { "Object", "left", T::Coord, "" }, { "Object", "top", T::Coord, "" }, { "Object", "right", T::Coord, "" }, { "Object", "bottom", T::Coord, "" },
              { "Object", "width", T::Int, "" }, { "Object", "height", T::Int, "" }, { "Object", "holeCount", T::Int, "" },
@@ -206,7 +209,9 @@ void CellArena::initStandardSymbols()
              { "Pixel", "seenUpLeft", T::Ref, "Object" }, { "Pixel", "seenUpRight", T::Ref, "Object" }, { "Pixel", "seenDownLeft", T::Ref, "Object" }, { "Pixel", "seenDownRight", T::Ref, "Object" },
              { "Pixel", "leftColor", T::Color, "" }, { "Pixel", "rightColor", T::Color, "" }, { "Pixel", "upColor", T::Color, "" }, { "Pixel", "downColor", T::Color, "" },
              { "Pixel", "upLeftColor", T::Color, "" }, { "Pixel", "upRightColor", T::Color, "" }, { "Pixel", "downLeftColor", T::Color, "" }, { "Pixel", "downRightColor", T::Color, "" },
-             { "Pixel", "mirrorXColor", T::Color, "" }, { "Pixel", "mirrorYColor", T::Color, "" }, { "Pixel", "halfTurnColor", T::Color, "" }, { "Pixel", "transposeColor", T::Color, "" } })
+             { "Pixel", "mirrorXColor", T::Color, "" }, { "Pixel", "mirrorYColor", T::Color, "" }, { "Pixel", "halfTurnColor", T::Color, "" }, { "Pixel", "transposeColor", T::Color, "" },
+             { "Pixel", "tile", T::Ref, "Pixel" }, { "Pixel", "block", T::Ref, "Pixel" }, { "Pixel", "inset", T::Ref, "Pixel" }, { "Pixel", "bounce", T::Ref, "Pixel" }, { "Pixel", "turned", T::Ref, "Pixel" }, { "Pixel", "part", T::Ref, "Panel" },
+             { "Pixel", "tileX", T::Coord, "" }, { "Pixel", "tileY", T::Coord, "" } })
         if (m_symbols->declaredType(type, slot) == SlotType::Unknown)
             m_symbols->declare(type, slot, kind, target);
     m_tPixel          = findType("Pixel");
@@ -223,6 +228,10 @@ void CellArena::initStandardSymbols()
     m_sPixelColors    = { internSlot("mirrorXColor"), internSlot("mirrorYColor"), internSlot("halfTurnColor"), internSlot("transposeColor"),
                           internSlot("leftColor"), internSlot("rightColor"), internSlot("upColor"), internSlot("downColor"),
                           internSlot("upLeftColor"), internSlot("upRightColor"), internSlot("downLeftColor"), internSlot("downRightColor") };
+    for (size_t i = 0; i < kPixelLinks; ++i)
+        m_sPixelLinks[i] = internSlot(kLinkSlots[i]);
+    m_sSource = internSlot("source");
+    m_sPixels = internSlot("pixels");
     if (m_byType->size() < m_symbols->typeNames.size()) {
         m_byType->resize(m_symbols->typeNames.size());
     }
@@ -470,10 +479,13 @@ void CellArena::ensureBridgeCache(CellId gridCell) const
 constexpr int kLookX[] = { -1, 1, 0, 0, -1, 1, -1, 1 };
 constexpr int kLookY[] = { 0, 0, -1, 1, -1, -1, 1, 1 };
 
-void CellArena::ensurePixelRelations(CellId gridCell) const
+const CellArena::PixelRelations& CellArena::ensurePixelRelations(CellId gridCell) const
 {
-    if (m_pixelRelations && m_pixelRelations->grid == gridCell && m_pixelRelations->sceneVersion == m_sceneVersion)
-        return;
+    auto current = [&](const auto& r) { return r && r->grid == gridCell && r->sceneVersion == m_sceneVersion; };
+    if (current(m_pixelRelations[1]))
+        std::swap(m_pixelRelations[0], m_pixelRelations[1]);
+    if (current(m_pixelRelations[0]))
+        return *m_pixelRelations[0];
     auto rel          = std::make_shared<PixelRelations>();
     rel->grid         = gridCell;
     rel->sceneVersion = m_sceneVersion;
@@ -522,21 +534,83 @@ void CellArena::ensurePixelRelations(CellId gridCell) const
         for (CellId px : get(hole, "pixels").items)
             if (auto i = get(px, m_sIndex).asInt(-1); i >= 0 && static_cast<size_t>(i) < rel->refs.size())
                 rel->refs[static_cast<size_t>(i)][6] = hole;
-    m_pixelRelations = std::move(rel);
+    m_pixelRelations[1] = std::exchange(m_pixelRelations[0], std::move(rel));
+    return *m_pixelRelations[0];
+}
+
+bool CellArena::isLinkSlot(std::string_view slot)
+{
+    return std::find(kLinkSlots.begin(), kLinkSlots.end(), slot) != kLinkSlots.end();
+}
+
+void CellArena::linkSource(CellId source)
+{
+    if (source != kNullCell)
+        set(activeScene(), m_sSource, Val::makeRef(source));
+}
+
+const std::vector<CellId>& CellArena::itemsOf(CellId c, SlotId s) const
+{
+    static const std::vector<CellId> kNone;
+    for (auto& e : slotsOf(c))
+        if (e.slot == s)
+            return e.val.items;
+    return kNone;
+}
+
+Val CellArena::pixelLink(CellId c, size_t link) const
+{
+    CellId grid = get(c, m_sSceneOwner).asRef(), source = sourceOf(grid);
+    if (source == kNullCell)
+        return Val::empty();
+    SlotId sWidth = findSlot("width"), sHeight = findSlot("height");
+    int w = static_cast<int>(get(grid, sWidth).asInt()), h = static_cast<int>(get(grid, sHeight).asInt());
+    int sw = static_cast<int>(get(source, sWidth).asInt()), sh = static_cast<int>(get(source, sHeight).asInt());
+    int index = static_cast<int>(get(c, m_sIndex).asInt());
+    if (w <= 0 || h <= 0 || sw <= 0 || sh <= 0)
+        return Val::empty();
+    int x = index % w, y = index / w;
+    auto pixel = [&](int u, int v) {
+        return u < 0 || v < 0 || u >= sw || v >= sh ? Val::empty() : Val::makeRef(itemsOf(source, m_sPixels)[static_cast<size_t>(v * sw + u)]);
+    };
+    switch (link) {
+    case 0: return pixel(x % sw, y % sh);
+    case 1:
+        if (w % sw == 0 && h % sh == 0)
+            return pixel(x / (w / sw), y / (h / sh));
+        if (sw % w == 0 && sh % h == 0)
+            return pixel(x * (sw / w), y * (sh / h));
+        return Val::empty();
+    case 2: return (w - sw) % 2 || (h - sh) % 2 ? Val::empty() : pixel(x - (w - sw) / 2, y - (h - sh) / 2);
+    case 3: {
+        auto panels = inScene(source, "Panel");
+        if (panels.size() != static_cast<size_t>(w * h))
+            return Val::empty();
+        SlotId left = findSlot("left");
+        auto first  = get(panels.front(), left);
+        auto rows   = std::count_if(panels.begin(), panels.end(), [&](CellId p) { return get(p, left) == first; });
+        return rows == h ? Val::makeRef(panels[static_cast<size_t>(index)]) : Val::empty();
+    }
+    case 4: return Val::makeInt(x / sw);
+    case 5: return Val::makeInt(y / sh);
+    case 6: return pixel((x / sw) % 2 ? sw - 1 - x % sw : x % sw, (y / sh) % 2 ? sh - 1 - y % sh : y % sh);
+    default: return pixel(y % sw, x % sh);
+    }
 }
 
 Val CellArena::pixelRelation(CellId c, SlotId s) const
 {
     auto ref   = std::find(m_sPixelRefs.begin(), m_sPixelRefs.end(), s);
     auto color = std::find(m_sPixelColors.begin(), m_sPixelColors.end(), s);
-    if (ref == m_sPixelRefs.end() && color == m_sPixelColors.end())
-        return Val::empty();
+    if (ref == m_sPixelRefs.end() && color == m_sPixelColors.end()) {
+        auto link = std::find(m_sPixelLinks.begin(), m_sPixelLinks.end(), s);
+        return link == m_sPixelLinks.end() ? Val::empty() : pixelLink(c, static_cast<size_t>(link - m_sPixelLinks.begin()));
+    }
     CellId grid = get(c, m_sSceneOwner).asRef();
     auto index  = get(c, m_sIndex).asInt(-1);
     if (grid == kNullCell || index < 0)
         return Val::empty();
-    ensurePixelRelations(grid);
-    auto& rel = *m_pixelRelations;
+    auto& rel = ensurePixelRelations(grid);
     if (static_cast<size_t>(index) >= rel.refs.size())
         return Val::empty();
     if (ref != m_sPixelRefs.end()) {
@@ -1511,7 +1585,7 @@ uint64_t CellArena::stateHash() const
         const auto& rawSlots = slotsOf(cur);
         ordered.reserve(rawSlots.size());
         for (const auto& se : rawSlots) {
-            if (cur == m_env && se.slot == sInput) continue;
+            if ((cur == m_env && se.slot == sInput) || se.slot == m_sSource) continue;
             ordered.push_back({ slotName(se.slot), se });
         }
         std::sort(ordered.begin(), ordered.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
@@ -1913,6 +1987,16 @@ OpPtr OpNode::overlayPanels(Reduction reduction, int transparentBg, int outputBg
     return op;
 }
 
+OpPtr OpNode::canvas(ExprPtr width, ExprPtr height, ExprPtr fill)
+{
+    auto op  = std::make_shared<OpNode>();
+    op->kind = OpKind::Canvas;
+    op->e1   = std::move(width);
+    op->e2   = std::move(height);
+    op->e3   = std::move(fill);
+    return op;
+}
+
 OpPtr OpNode::stampAtAnchor(ExprPtr tmpl, ExprPtr color, bool eraseSource)
 {
     auto op  = std::make_shared<OpNode>();
@@ -2185,6 +2269,7 @@ bool reparseScene(CellArena& arena)
         return false;
     auto id = arena.activeScene();
     arena.loadGrid(*g, static_cast<ParseMode>(arena.get(id, "parseMode").asInt()), true, static_cast<int>(arena.get(id, "forcedBg").asInt(-1)));
+    arena.linkSource(arena.sourceOf(id));
     return true;
 }
 
@@ -2409,8 +2494,23 @@ bool transformGrid(CellArena& arena, const OpPtr& op, const BindMap& vars)
                     out[k / w][k % w] = seed;
         }
     }
-    if (out != g)
+    if (out != g) {
         arena.loadGrid(out, static_cast<ParseMode>(get(grid, "parseMode")), true, get(grid, "forcedBg"));
+        if (op->kind != OpKind::OverlayPanels)
+            arena.linkSource(arena.sourceOf(grid));
+    }
+    return true;
+}
+
+bool execCanvasAdapter(CellArena& arena, const OpPtr& op, const BindMap& vars)
+{
+    auto source = arena.activeScene();
+    auto w = evalExpr(arena, op->e1, vars).asInt(-1), h = evalExpr(arena, op->e2, vars).asInt(-1), fill = evalExpr(arena, op->e3, vars).asInt(-1);
+    if (w < 1 || h < 1 || w > 30 || h > 30 || fill < 0 || fill > 9 || !arena.has(source, "pixels"))
+        return false;
+    arena.loadGrid(GridData(static_cast<size_t>(h), std::vector<int>(static_cast<size_t>(w), static_cast<int>(fill))),
+                   static_cast<ParseMode>(arena.get(source, "parseMode").asInt()), true, static_cast<int>(fill));
+    arena.linkSource(source);
     return true;
 }
 
@@ -2593,6 +2693,8 @@ bool execDomainAdapter(CellArena& arena, const OpPtr& op, const BindMap& vars)
     case OpKind::StampAtAnchor:
     case OpKind::FillRegionFromSeed:
         return transformGrid(arena, op, vars);
+    case OpKind::Canvas:
+        return execCanvasAdapter(arena, op, vars);
     case OpKind::StringAppend:
         return execStringAppendAdapter(arena, op, vars);
     case OpKind::StringReplace:
@@ -3181,6 +3283,8 @@ std::string fmtOp(const OpPtr& op)
         return "STAMP(" + fmtExpr(op->e1) + ", " + fmtExpr(op->e2) + (op->eraseSource ? ", erase)" : ")");
     case OpKind::FillRegionFromSeed:
         return "FILL(" + fmtPred(op->cond) + (op->enclosedOnly ? ", enclosed)" : ")");
+    case OpKind::Canvas:
+        return "CANVAS(" + fmtExpr(op->e1) + ", " + fmtExpr(op->e2) + ", " + fmtExpr(op->e3) + ")";
     case OpKind::CropToCell:
         return (op->inner ? "CROP_INNER(" : "CROP(") + fmtExpr(op->e1) + ")";
     case OpKind::StepObject: {
@@ -3421,6 +3525,11 @@ nlohmann::json opToJson(const OpPtr& op)
         j["cond"] = predToJson(op->cond);
         j["body"] = opToJson(op->body);
         break;
+    case OpKind::Canvas:
+        j["e1"] = exprToJson(op->e1);
+        j["e2"] = exprToJson(op->e2);
+        j["e3"] = exprToJson(op->e3);
+        break;
     case OpKind::OverlayPanels:
     case OpKind::StampAtAnchor:
     case OpKind::FillRegionFromSeed:
@@ -3499,6 +3608,11 @@ OpPtr opFromJson(const nlohmann::json& j)
         n->refreshScene = j.value("refreshScene", false);
         n->cond     = predFromJson(j.at("cond"));
         n->body     = opFromJson(j.at("body"));
+        break;
+    case OpKind::Canvas:
+        n->e1 = exprFromJson(j.at("e1"));
+        n->e2 = exprFromJson(j.at("e2"));
+        n->e3 = exprFromJson(j.at("e3"));
         break;
     case OpKind::OverlayPanels:
     case OpKind::StampAtAnchor:
@@ -3667,6 +3781,7 @@ const std::vector<DomainAdapterSpec>& domainAdapters()
         { OpKind::OverlayPanels, "Overlay", "grid", { "Grid", "Panel" }, { "Grid" }, ">=2 equal-sized panels", "replaces active scene with panel reduction", true, false, 2.0, nullptr },
         { OpKind::StampAtAnchor, "Stamp", "grid", { "Grid", "Object", "Int" }, { "Grid" }, "non-conflicting anchor matches", "replaces active scene with stamped templates", true, false, 2.0, nullptr },
         { OpKind::FillRegionFromSeed, "RegionFill", "grid", { "Grid", "Pixel" }, { "Grid" }, "unambiguous single-seed region", "replaces active scene with flooded regions", true, false, 2.0, nullptr },
+        { OpKind::Canvas, "Canvas", "grid", { "Grid", "Int", "Int", "Int" }, { "Grid" }, "1..30 cells per side", "replaces active scene with a filled grid linked to its source", true, false, 1.1, nullptr },
         { OpKind::StringAppend, "StringAppend", "string", { "String", "Int" }, { "String" }, "active scene is String", "appends Symbol cell", true, false, 0.8, nullptr },
         { OpKind::StringReplace, "StringReplace", "string", { "String" }, { "String" }, "non-empty pattern", "replaces active String scene", true, false, 1.0, nullptr },
     };

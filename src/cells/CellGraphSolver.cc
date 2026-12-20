@@ -312,6 +312,44 @@ std::vector<FrameHypothesis> discoverFrames(
     return frames;
 }
 
+std::vector<FrameHypothesis> discoverCanvases(const GridPairs& train, ParseMode mode, const std::vector<CellArena>& inputs)
+{
+    std::vector<int64_t> widths, heights, fills;
+    bool resized = false;
+    for (auto& [x, y] : train) {
+        resized |= gridH(x) != gridH(y) || gridW(x) != gridW(y);
+        widths.push_back(gridW(y));
+        heights.push_back(gridH(y));
+        std::array<int, 10> count {};
+        for (auto& row : y)
+            for (int c : row)
+                ++count[static_cast<size_t>(c)];
+        fills.push_back(std::max_element(count.begin(), count.end()) - count.begin());
+    }
+    if (!resized)
+        return {};
+    auto scenes = arenaPointers(inputs);
+    auto ws = solveSizes(scenes, widths, "width", 2, activeStats), hs = solveSizes(scenes, heights, "height", 2, activeStats);
+    if (ws.empty() || hs.empty())
+        return {};
+    ExprPtr fill = ExprNode::get(ExprNode::unique("Grid", nullptr), "bg");
+    if (evaluateScenes({ fill }, scenes) != fills) {
+        if (std::all_of(fills.begin(), fills.end(), [&](int64_t f) { return f == fills.front(); }))
+            fill = ExprNode::litInt(fills.front());
+        else if (auto solved = solveSceneValue(scenes, fills, QueryScope::ActiveScene, nullptr, activeStats))
+            fill = *solved;
+    }
+    std::vector<FrameHypothesis> out;
+    for (size_t i = 0; i < std::max(ws.size(), hs.size()); ++i) {
+        auto op   = OpNode::canvas(ws[std::min(i, ws.size() - 1)], hs[std::min(i, hs.size() - 1)], fill);
+        auto text = formatProgram({ op, mode });
+        if (mode != ParseMode::Parts4 && text.find("Object") == std::string::npos && text.find("Hole") == std::string::npos)
+            continue;
+        out.push_back({ op, mode, std::vector<CropBox>(train.size()), programCost({ op, mode }) });
+    }
+    return out;
+}
+
 std::vector<OpPtr> buildForwardBindingPrefixes(const std::vector<CellArena>& inArenas, const SynthCapabilities& caps)
 {
     std::vector<OpPtr> binds;
@@ -799,6 +837,25 @@ void proposePixels(const Island& node, const Emit& emit)
     auto x         = E::var("x");
     auto table     = indexCells("Pixel", "x", cells, activeStats);
     size_t support = std::min<size_t>(2, scenes.size());
+    std::vector<std::pair<OpPtr, Indices>> rules;
+    auto combine = [&]() {
+        std::vector<OpPtr> steps;
+        std::set<size_t> covered;
+        while (steps.size() < 4) {
+            size_t best = 0, gain = 0;
+            for (size_t r = 0; r < rules.size(); ++r) {
+                size_t fresh = static_cast<size_t>(std::count_if(rules[r].second.begin(), rules[r].second.end(), [&](size_t i) { return !covered.contains(i); }));
+                if (fresh > gain)
+                    best = r, gain = fresh;
+            }
+            if (!gain)
+                break;
+            steps.push_back(rules[best].first);
+            covered.insert(rules[best].second.begin(), rules[best].second.end());
+        }
+        if (steps.size() > 1)
+            emit(nullptr, combineSteps(steps));
+    };
     auto cover     = [&](const Indices& pos, const Indices& neg, const ExprPtr& value, int limit) {
         std::set<size_t> demos;
         for (size_t i : pos)
@@ -808,6 +865,8 @@ void proposePixels(const Island& node, const Emit& emit)
         auto sels = induceSelectors(table, pos, neg, limit, true);
         for (auto& sel : sels)
             emit(nullptr, paint("Pixel", sel, value));
+        if (!sels.empty())
+            rules.emplace_back(paint("Pixel", sels.front(), value), pos);
         return !sels.empty();
     };
 
@@ -832,17 +891,23 @@ void proposePixels(const Island& node, const Emit& emit)
         }
     }
     if (colors.size() < 2)
-        return;
-    auto copy = [&](const ExprPtr& value, int limit) {
+        return combine();
+    auto copyColumn = [&](const ExprPtr& value, const std::vector<int64_t>& column, int limit) {
         Indices pos, neg;
         for (size_t i = 0; i < classes.size(); ++i) {
-            int64_t got = evaluateExpr(*cells[i].arena, value, "x", cells[i].id).asInt(-1);
+            int64_t got = column[i];
             if (classes[i].mixed || got != classes[i].goal)
                 neg.push_back(i);
             else if (classes[i].changed())
                 pos.push_back(i);
         }
         cover(pos, neg, value, limit);
+    };
+    auto copy = [&](const ExprPtr& value, int limit) {
+        std::vector<int64_t> column;
+        for (auto& c : cells)
+            column.push_back(evaluateExpr(*c.arena, value, "x", c.id).asInt(-1));
+        copyColumn(value, column, limit);
     };
     for (auto& value : solveCellValues("Pixel", "x", changed, goals, 2, activeStats))
         if (value->kind != ExprKind::LitInt)
@@ -855,6 +920,21 @@ void proposePixels(const Island& node, const Emit& emit)
         else if (s.type == SlotType::Ref && s.target == "Object")
             copy(E::get(E::get(x, s.slot), "color"), 1);
     }
+    std::vector<std::pair<size_t, size_t>> linked;
+    for (size_t t = 0; t < table.terms.size(); ++t) {
+        auto& e = table.terms[t].expr;
+        if (table.terms[t].type != SlotType::Color || e->kind != ExprKind::GetSlot || e->lhs->kind != ExprKind::GetSlot || !CellArena::isLinkSlot(e->lhs->name))
+            continue;
+        size_t right = 0;
+        for (size_t i = 0; i < classes.size(); ++i)
+            right += classes[i].changed() && table.values[t][i] == classes[i].goal;
+        if (right)
+            linked.emplace_back(right, t);
+    }
+    std::stable_sort(linked.begin(), linked.end(), [](auto& a, auto& b) { return a.first > b.first; });
+    for (size_t k = 0; k < linked.size() && k < 8; ++k)
+        copyColumn(table.terms[linked[k].second].expr, table.values[linked[k].second], 1);
+    combine();
 }
 
 void proposeGrowth(const Island& node, int bg, ParseMode mode, const Emit& emit)
@@ -1327,6 +1407,11 @@ std::vector<SynthCandidate> synthesizeCore(const GridPairs& train, const SynthCa
                 prior += parent->delta[i].error;
             node.delta.push_back(std::move(d));
         }
+        double mean = err / static_cast<double>(train.size());
+        if (!parent && !node.pending && (tel.startError < 0 || mean < tel.startError))
+            tel.startError = mean;
+        if (tel.bestError < 0 || mean < tel.bestError)
+            tel.bestError = mean;
         if (parent && err >= prior) {
             if (parent->slack <= 0 || err > 1.5 * prior)
                 return;
@@ -1432,6 +1517,13 @@ std::vector<SynthCandidate> synthesizeCore(const GridPairs& train, const SynthCa
         ++tel.statesExpanded;
         auto ts     = std::chrono::steady_clock::now();
         auto frames = discoverFrames(train, mode, inputs, 8);
+        bool cropFits = std::any_of(frames.begin(), frames.end(), [](auto& f) { return f.cropOp && f.cropOp->kind == OpKind::CropToCell; });
+        if (!caps.eraseInputOnCrop && !cropFits)
+            for (auto& canvas : discoverCanvases(train, mode, inputs))
+                frames.push_back(std::move(canvas));
+        for (auto& f : frames)
+            if (f.cropOp)
+                tel.frames.push_back({ f.cropOp, mode, bg });
         tel.selectUs += elapsedUs(ts);
         std::set<std::string> uniqueFrames;
         for (auto& fh : frames) {
