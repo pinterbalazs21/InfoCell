@@ -805,7 +805,7 @@ void proposePixels(const Island& node, const Emit& emit)
             demos.insert(cells[i].demo);
         if (demos.size() < support)
             return false;
-        auto sels = induceSelectors(table, pos, neg, limit);
+        auto sels = induceSelectors(table, pos, neg, limit, true);
         for (auto& sel : sels)
             emit(nullptr, paint("Pixel", sel, value));
         return !sels.empty();
@@ -821,7 +821,7 @@ void proposePixels(const Island& node, const Emit& emit)
         if (cover(pos, neg, E::litInt(color), 2))
             continue;
         for (auto& s : schema) {
-            if (s.slot == "color")
+            if (s.type != SlotType::Ref && !s.slot.ends_with("ridge") && s.slot != "bridgeColor")
                 continue;
             Indices part;
             for (size_t i : pos)
@@ -854,6 +854,160 @@ void proposePixels(const Island& node, const Emit& emit)
             copy(E::get(x, s.slot), 1);
         else if (s.type == SlotType::Ref && s.target == "Object")
             copy(E::get(E::get(x, s.slot), "color"), 1);
+    }
+}
+
+void proposeGrowth(const Island& node, int bg, ParseMode mode, const Emit& emit)
+{
+    static const std::array<std::string, 8> neighbors { "leftColor", "rightColor", "upColor", "downColor", "upLeftColor", "upRightColor", "downLeftColor", "downRightColor" };
+    size_t demos = node.scenes.size();
+    std::vector<std::vector<CellId>> pixels(demos);
+    std::map<std::pair<int, int>, std::set<size_t>> writes;
+    for (size_t i = 0; i < demos; ++i) {
+        auto& a   = node.scenes[i];
+        pixels[i] = a.get(a.activeScene(), "pixels").items;
+        int width = gridW(node.goals[i]);
+        if (static_cast<int>(pixels[i].size()) != width * gridH(node.goals[i]))
+            return;
+        for (size_t j = 0; j < pixels[i].size(); ++j) {
+            int from = static_cast<int>(a.get(pixels[i][j], "color").asInt()), to = node.goals[i][j / width][j % width];
+            if (to >= 0 && to != from)
+                writes[{ from, to }].insert(i);
+        }
+    }
+    std::erase_if(writes, [&](auto& w) { return w.second.size() < std::min<size_t>(2, demos); });
+    if (writes.empty() || writes.size() > 4)
+        return;
+
+    Scenes finished = node.scenes;
+    for (size_t i = 0; i < demos; ++i) {
+        finished[i].has(pixels[i].front(), "seenLeft");
+        int width = gridW(node.goals[i]);
+        for (size_t j = 0; j < pixels[i].size(); ++j)
+            if (int to = node.goals[i][j / width][j % width]; to >= 0)
+                finished[i].set(pixels[i][j], "color", Val::makeInt(to));
+    }
+    std::set<std::string> usable(neighbors.begin(), neighbors.end());
+    for (auto& s : discoverSchema(arenaPointers(finished), "Pixel"))
+        if (s.type == SlotType::Ref && s.slot != "owner")
+            usable.insert(s.slot);
+
+    auto x = E::var("x");
+    for (auto& [write, where] : writes) {
+        auto [from, to] = write;
+        std::vector<CellSample> cells;
+        std::vector<char> painted, mixed;
+        for (size_t i = 0; i < demos; ++i) {
+            std::map<std::vector<int64_t>, size_t> index;
+            std::vector<SlotId> slots;
+            for (auto& s : usable)
+                slots.push_back(finished[i].findSlot(s));
+            for (CellId px : pixels[i]) {
+                if (node.scenes[i].get(px, "color").asInt() != from)
+                    continue;
+                std::vector<int64_t> key;
+                for (auto s : slots) {
+                    Val v = finished[i].get(px, s);
+                    key.push_back(v.isEmpty() ? kNoValue : v.kind == ValKind::Ref ? static_cast<int64_t>(v.asRef()) : v.num);
+                }
+                bool paint       = finished[i].get(px, "color").asInt() == to;
+                auto [it, fresh] = index.emplace(std::move(key), cells.size());
+                if (fresh) {
+                    cells.push_back({ &finished[i], px, i });
+                    painted.push_back(paint);
+                    mixed.push_back(false);
+                } else if (painted[it->second] != static_cast<char>(paint)) {
+                    mixed[it->second] = true;
+                }
+            }
+        }
+        auto table = indexCells("Pixel", "x", cells, activeStats);
+        keepSlots(table, usable);
+        std::vector<std::pair<double, PredPtr>> clauses;
+        for (auto& side : neighbors) {
+            std::map<int64_t, std::pair<std::vector<size_t>, std::vector<size_t>>> byColor;
+            for (size_t i = 0; i < cells.size(); ++i)
+                if (Val v = cells[i].arena->get(cells[i].id, side); !v.isEmpty() && v.num != from)
+                    (painted[i] && !mixed[i] ? byColor[v.num].first : byColor[v.num].second).push_back(i);
+            for (auto& [color, split] : byColor) {
+                std::set<size_t> support;
+                for (size_t i : split.first)
+                    support.insert(cells[i].demo);
+                if (support.size() < std::min<size_t>(2, demos))
+                    continue;
+                for (auto& extra : induceSelectors(table, split.first, split.second, 2, true)) {
+                    auto clause = P::and_(P::compare(CmpOp::Eq, E::get(x, "color"), E::litInt(from)), P::compare(CmpOp::Eq, E::get(x, side), E::litInt(color)));
+                    if (extra)
+                        clause = P::and_(clause, extra);
+                    clauses.emplace_back(predCostOf(clause), clause);
+                }
+            }
+        }
+        std::stable_sort(clauses.begin(), clauses.end(), [](auto& a, auto& b) { return a.first < b.first; });
+        if (clauses.size() > 12)
+            clauses.resize(12);
+
+        auto grow = [&](const std::vector<PredPtr>& chosen) {
+            std::vector<OpPtr> steps;
+            for (auto& c : chosen)
+                steps.push_back(O::forEach("x", { "Pixel", c }, O::set(x, "color", E::litInt(to))));
+            auto op          = O::repeat(combineSteps(steps), P::lit(true), 0);
+            op->refreshScene = true;
+            return op;
+        };
+        auto reach = [&](const std::vector<PredPtr>& chosen) {
+            auto op          = grow(chosen);
+            op->refreshScene = false;
+            int fixed        = 0;
+            for (size_t i = 0; i < demos; ++i) {
+                CellArena a = node.scenes[i];
+                if (!executeProgram(a, { op, mode, bg }))
+                    return -1;
+                int width = gridW(node.goals[i]);
+                for (size_t j = 0; j < pixels[i].size(); ++j) {
+                    auto now = a.get(pixels[i][j], "color").asInt();
+                    if (now == node.scenes[i].get(pixels[i][j], "color").asInt())
+                        continue;
+                    if (now != node.goals[i][j / width][j % width])
+                        return -1;
+                    ++fixed;
+                }
+            }
+            return fixed;
+        };
+        std::map<PredPtr, int> alone;
+        std::erase_if(clauses, [&](auto& c) { return (alone[c.second] = reach({ c.second })) < 0; });
+        std::vector<PredPtr> chosen;
+        int best = 0;
+        for (bool progress = true; progress && chosen.size() < 4;) {
+            progress = false;
+            PredPtr pick;
+            for (auto& [_, clause] : clauses) {
+                if (std::find(chosen.begin(), chosen.end(), clause) != chosen.end())
+                    continue;
+                auto trial = chosen;
+                trial.push_back(clause);
+                if (int got = chosen.empty() ? alone[clause] : reach(trial); got > best) {
+                    best     = got;
+                    pick     = clause;
+                    progress = true;
+                }
+            }
+            if (pick) {
+                chosen.push_back(pick);
+                emit(nullptr, grow(chosen));
+            }
+        }
+        for (size_t i = 0; i < chosen.size() && chosen.size() > 1;) {
+            auto trial = chosen;
+            trial.erase(trial.begin() + static_cast<std::ptrdiff_t>(i));
+            if (reach(trial) == best) {
+                chosen = std::move(trial);
+                emit(nullptr, grow(chosen));
+            } else {
+                ++i;
+            }
+        }
     }
 }
 
@@ -1396,6 +1550,8 @@ std::vector<SynthCandidate> synthesizeCore(const GridPairs& train, const SynthCa
             auto ts           = std::chrono::steady_clock::now();
             proposePaint(node, inputs, train, caps, emit, tel);
             proposePixels(node, emit);
+            if (!node.pending)
+                proposeGrowth(node, bg, mode, emit);
             if (node.pending) {
                 tel.selectUs += std::max<int64_t>(0, elapsedUs(ts) - (tel.branchUs + tel.hashUs + tel.replayUs - subBefore));
                 continue;

@@ -327,8 +327,8 @@ private:
         std::vector<std::array<int8_t, 5>> slots;
     };
 
-    static constexpr size_t kPixelRefs   = 7;
-    static constexpr size_t kPixelColors = 4;
+    static constexpr size_t kPixelRefs   = 11;
+    static constexpr size_t kPixelColors = 12;
 
     struct PixelRelations
     {

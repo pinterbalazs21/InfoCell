@@ -1,4 +1,6 @@
 #include <chrono>
+#include <random>
+
 #include <gtest/gtest.h>
 
 #include "cells/CellArena.h"
@@ -1289,6 +1291,43 @@ TEST(CellArenaTest, Milestone5_SelectorsRelateTheCellToSomething)
         neg.push_back({ &b, id, 1 });
     for (auto& selector : induceSelectors("Pixel", "x", pos, neg, 50))
         EXPECT_NE(formatPred(selector).find("x."), std::string::npos) << formatPred(selector);
+}
+
+TEST(CellArenaTest, Milestone6_DiagonalSightAndNeighborColors)
+{
+    CellArena a;
+    a.loadGrid({ { 0, 0, 0 }, { 0, 0, 0 }, { 5, 0, 0 } }, ParseMode::Parts4, true, 0);
+    auto pixels = a.get(a.activeScene(), "pixels").items;
+    EXPECT_EQ(a.get(a.get(pixels[2], "seenDownLeft").asRef(), "color").asInt(), 5);
+    EXPECT_FALSE(a.has(pixels[1], "seenDownLeft"));
+    EXPECT_FALSE(a.has(pixels[4], "touching"));
+    EXPECT_EQ(a.get(pixels[4], "downLeftColor").asInt(-1), 5);
+    EXPECT_EQ(a.get(pixels[3], "downColor").asInt(-1), 5);
+    EXPECT_FALSE(a.has(pixels[0], "upColor"));
+}
+
+TEST(CellArenaTest, Milestone6_GrowthFollowsAMaze)
+{
+    auto pair = [](size_t w, size_t h, uint32_t seed) {
+        std::mt19937 rng(seed);
+        GridData x(h, std::vector<int>(w));
+        for (auto& row : x)
+            for (int& c : row)
+                c = rng() % 10 < 3 ? 5 : 0;
+        x[0][0] = 2;
+        x[0][1] = x[1][0] = x[1][1] = 0;
+        auto y = x;
+        for (size_t r = 0; r < h; ++r)
+            for (size_t c = 0; c < w; ++c)
+                if (y[r][c] == 0 && ((r && y[r - 1][c] == 2) || (c && y[r][c - 1] == 2)))
+                    y[r][c] = 2;
+        return std::make_pair(x, y);
+    };
+    auto programs = synthesizePrograms({ pair(9, 9, 1), pair(10, 8, 2), pair(8, 11, 3) });
+    ASSERT_FALSE(programs.empty());
+    auto [x, y] = pair(13, 12, 4);
+    EXPECT_EQ(replayGridProgramJson(programToJson(programs.front().program), x), y) << programs.front().dsl;
+    EXPECT_NE(programs.front().dsl.find("REPEAT"), std::string::npos) << programs.front().dsl;
 }
 
 } // namespace

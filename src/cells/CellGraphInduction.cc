@@ -65,6 +65,12 @@ struct Evaluator
     std::map<const ExprNode*, RankShape> shapes;
     std::map<std::tuple<const ExprNode*, const CellArena*, CellId>, std::map<int64_t, std::vector<int64_t>>> ranks;
     SlotId ownerSlot = kNullSlot;
+    struct Hop
+    {
+        std::vector<Val> first;
+        std::map<std::pair<const CellArena*, std::string>, std::map<CellId, int64_t>> second;
+    };
+    std::map<std::string, Hop> hops;
 
     SlotId sceneOwner(const CellArena& a)
     {
@@ -169,6 +175,32 @@ std::vector<int64_t> column(Evaluator& ev, const ExprPtr& e, const std::vector<C
     std::vector<int64_t> out;
     out.reserve(cells.size());
     std::vector<std::string> path;
+    if (slotPath(e, var, path) && path.size() == 2 && path[1] != "count") {
+        auto& hop = ev.hops[path[0]];
+        if (hop.first.empty())
+            for (auto& c : cells)
+                hop.first.push_back(c.arena->get(c.id, path[0]));
+        const CellArena* arena            = nullptr;
+        std::map<CellId, int64_t>* values = nullptr;
+        SlotId slot                       = kNullSlot;
+        for (size_t i = 0; i < cells.size(); ++i) {
+            if (cells[i].arena != arena) {
+                arena  = cells[i].arena;
+                slot   = arena->findSlot(path[1]);
+                values = &hop.second[{ arena, path[1] }];
+            }
+            if (hop.first[i].kind != ValKind::Ref) {
+                out.push_back(kNoValue);
+                continue;
+            }
+            auto [it, fresh] = values->emplace(hop.first[i].asRef(), kNoValue);
+            if (fresh)
+                it->second = valueOf(arena->get(it->first, slot));
+            out.push_back(it->second);
+        }
+        return out;
+    }
+    path.clear();
     if (slotPath(e, var, path) && !path.empty()) {
         std::vector<SlotId> ids;
         const CellArena* resolved = nullptr;
@@ -466,6 +498,28 @@ CellTable indexCells(std::string_view type, const std::string& var, std::vector<
     return table;
 }
 
+void keepSlots(CellTable& table, const std::set<std::string>& slots)
+{
+    size_t kept = 0;
+    for (size_t t = 0; t < table.terms.size(); ++t) {
+        std::vector<std::string> path;
+        if (!slotPath(table.terms[t].expr, table.var, path) || path.empty() || !slots.contains(path.front()))
+            continue;
+        if (kept != t) {
+            table.terms[kept]  = std::move(table.terms[t]);
+            table.values[kept] = std::move(table.values[t]);
+        }
+        ++kept;
+    }
+    table.terms.resize(kept);
+    table.values.resize(kept);
+    for (size_t s = 0; s < table.schema.size(); ++s)
+        if (!slots.contains(table.schema[s].slot)) {
+            table.schema[s].type = SlotType::Hidden;
+            table.links[s].clear();
+        }
+}
+
 std::vector<PredPtr> induceSelectors(std::string_view type, const std::string& var, const std::vector<CellRef>& pos, const std::vector<CellRef>& neg, int limit, InductionStats* stats)
 {
     if (pos.empty())
@@ -480,7 +534,7 @@ std::vector<PredPtr> induceSelectors(std::string_view type, const std::string& v
     return induceSelectors(indexCells(type, var, std::move(all), stats), yes, no, limit);
 }
 
-std::vector<PredPtr> induceSelectors(const CellTable& table, const std::vector<size_t>& pos, const std::vector<size_t>& neg, int limit)
+std::vector<PredPtr> induceSelectors(const CellTable& table, const std::vector<size_t>& pos, const std::vector<size_t>& neg, int limit, bool rejectChance)
 {
     if (pos.empty())
         return {};
@@ -493,7 +547,9 @@ std::vector<PredPtr> induceSelectors(const CellTable& table, const std::vector<s
     size_t np    = pos.size();
     std::vector<Atom> atoms;
     std::map<std::vector<char>, std::vector<Atom>> byTruth;
+    double tested = 1;
     auto consider = [&](auto&& make, auto&& holds, double penalty) {
+        ++tested;
         for (size_t i = 0; i < np; ++i)
             if (!holds(all[i]))
                 return;
@@ -601,13 +657,17 @@ std::vector<PredPtr> induceSelectors(const CellTable& table, const std::vector<s
     auto excludesAll = [&](const Atom& a) {
         return std::none_of(a.truth.begin() + static_cast<long>(np), a.truth.end(), [](char c) { return c; });
     };
+    double n = static_cast<double>(all.size()), k = static_cast<double>(np);
+    double evidence = rejectChance ? (std::lgamma(n + 1) - std::lgamma(k + 1) - std::lgamma(n - k + 1)) / std::log(2.0) : INFINITY;
+    if (evidence <= std::log2(tested))
+        return {};
     for (auto& a : atoms)
         if (excludesAll(a))
             cands.emplace_back(a.cost, a.pred);
     for (auto& a : alternatives)
         if (excludesAll(a))
             cands.emplace_back(a.cost + 0.05, a.pred);
-    if (static_cast<int>(cands.size()) < limit) {
+    if (static_cast<int>(cands.size()) < limit && evidence > 2 * std::log2(tested) - 1) {
         std::vector<const Atom*> partial;
         for (auto& a : atoms)
             if (!excludesAll(a) && partial.size() < 32)
