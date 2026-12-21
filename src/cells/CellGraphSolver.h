@@ -83,6 +83,8 @@ struct SynthTelemetry
     double bestError      = -1;
     std::string bestProgram;
     int background = -1;
+    int backgroundAttempts = 0;
+    void addBackgroundWork(const SynthTelemetry& other);
     std::vector<OpProgram> frames;
     InductionStats induction;
     std::vector<FoldFit> foldFits;

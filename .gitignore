@@ -4,3 +4,4 @@ conan/
 venv/
 .venv/
 notes.txt
+__pycache__/

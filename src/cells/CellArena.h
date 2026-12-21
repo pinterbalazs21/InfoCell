@@ -16,6 +16,10 @@ namespace infocell::cells {
 class World;
 }
 
+namespace infocell::cells::relations {
+struct Frame;
+}
+
 namespace infocell::cells::graph {
 
 using CellId = uint32_t;
@@ -196,6 +200,11 @@ public:
         size_t numCells      = 0;
         size_t journalPos    = 0;
         uint64_t savedEpoch  = 0;
+        uint64_t sceneVersion = 0;
+        uint64_t pixelEpoch = 0;
+        bool perceptsStale = false;
+        bool journaling = false;
+        size_t writePos = 0;
     };
 
     CellArena();
@@ -322,38 +331,24 @@ private:
 
     using TypeBuckets = std::vector<std::vector<CellId>>;
 
-    struct BridgeCache
+    struct RelationCache
     {
         CellId grid           = kNullCell;
+        bool indexedPixels    = false;
         uint64_t sceneVersion = 0;
-        uint64_t pixelEpoch   = 0;
-        std::vector<std::array<int8_t, 5>> slots;
-    };
-
-    static constexpr size_t kPixelRefs   = 11;
-    static constexpr size_t kPixelColors = 12;
-    static constexpr size_t kPixelLinks  = 12;
-
-    struct PixelRelations
-    {
-        CellId grid           = kNullCell;
-        uint64_t sceneVersion = 0;
-        int width             = 0;
-        std::vector<CellId> pixels;
-        std::vector<std::array<CellId, kPixelRefs>> refs;
-        mutable std::vector<int8_t> period;
-        mutable bool periodKnown = false;
+        uint64_t colorEpoch   = 0;
+        std::shared_ptr<const relations::Frame> frame;
+        std::shared_ptr<const std::vector<int>> colors;
+        std::vector<std::pair<uint64_t, std::shared_ptr<const std::vector<int64_t>>>> columns;
     };
 
     void initStandardSymbols();
     const CellRecord& record(CellId c) const;
     CellRecord& mutableRecord(CellId c);
     TypeBuckets& mutableTypeBuckets();
-    int bridgeSlotIndex(SlotId s) const;
-    void ensureBridgeCache(CellId gridCell) const;
-    const PixelRelations& ensurePixelRelations(CellId gridCell) const;
-    Val pixelRelation(CellId pixel, SlotId s) const;
-    Val pixelLink(CellId pixel, size_t link) const;
+    Val relationValue(CellId pixel, size_t relation) const;
+    void invalidateRelations(CellId c, SlotId s);
+    std::shared_ptr<const relations::Frame> relationFrame(CellId grid, CellId source) const;
     const std::vector<CellId>& itemsOf(CellId c, SlotId s) const;
 
     std::shared_ptr<SymbolTable> m_symbols;
@@ -370,23 +365,14 @@ private:
     std::vector<std::pair<CellId, SlotId>> m_writes;
     bool m_journaling = false;
     std::vector<UndoEntry> m_journal;
-    mutable std::shared_ptr<const BridgeCache> m_bridgeCache;
-    mutable std::array<std::shared_ptr<const PixelRelations>, 2> m_pixelRelations;
-    std::array<SlotId, kPixelRefs> m_sPixelRefs {};
-    std::array<SlotId, kPixelColors> m_sPixelColors {};
-    std::array<SlotId, kPixelLinks> m_sPixelLinks {};
-    SlotId m_sPeriodColor    = kNullSlot;
+    mutable std::array<std::shared_ptr<RelationCache>, 2> m_relationCaches;
+    std::shared_ptr<const std::vector<int16_t>> m_relationOfSlot;
     SlotId m_sSource         = kNullSlot;
     SlotId m_sPixels         = kNullSlot;
     TypeId m_tPixel          = kNullType;
     SlotId m_sColor          = kNullSlot;
     SlotId m_sIndex          = kNullSlot;
     SlotId m_sSceneOwner     = kNullSlot;
-    SlotId m_sBridgeColor    = kNullSlot;
-    SlotId m_sRowBridge      = kNullSlot;
-    SlotId m_sColBridge      = kNullSlot;
-    SlotId m_sDiagBridge     = kNullSlot;
-    SlotId m_sAntiDiagBridge = kNullSlot;
 };
 
 struct ExprNode;

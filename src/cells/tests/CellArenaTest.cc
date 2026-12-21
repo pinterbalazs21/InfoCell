@@ -5,6 +5,7 @@
 
 #include "cells/CellArena.h"
 #include "cells/CellGraphInduction.h"
+#include "cells/CellGraphRelations.h"
 #include "cells/CellGraphSolver.h"
 #include "cells/World.h"
 #include "util/Log.h"
@@ -1347,6 +1348,11 @@ TEST(CellArenaTest, Milestone7_CanvasLinksReachTheSource)
     EXPECT_EQ(color(1, 0, "turned"), 3);
     EXPECT_EQ(color(2, 1, "inset"), 1);
     EXPECT_EQ(color(0, 0, "inset"), -1);
+    auto source = a.sourceOf(a.activeScene());
+    a.erase(a.activeScene(), "source");
+    EXPECT_EQ(color(2, 0, "tile"), -1);
+    a.linkSource(source);
+    EXPECT_EQ(color(2, 0, "tile"), 1);
 }
 
 TEST(CellArenaTest, Milestone9_PixelChoiceReadsOneScene)
@@ -1387,6 +1393,31 @@ TEST(CellArenaTest, Milestone9_CoverOrdersOverlappingRules)
     EXPECT_NE(result.front().dsl.find("ELSE"), std::string::npos) << result.front().dsl;
 }
 
+TEST(CellArenaTest, BackgroundWorkPreservesSelectedFit)
+{
+    SynthTelemetry chosen, other;
+    chosen.background = 0;
+    chosen.vmTicks = 5;
+    chosen.lopoPass2 = 2;
+    chosen.bestError = 0;
+    other.background = 3;
+    other.vmTicks = 12;
+    other.foldStates = 4;
+    other.pageDetaches = 7;
+    other.peakArenaCells = 80;
+    other.induction.obligations = 6;
+    other.lopoPass2 = 1;
+    chosen.addBackgroundWork(other);
+    EXPECT_EQ(chosen.vmTicks, 17);
+    EXPECT_EQ(chosen.foldStates, 4);
+    EXPECT_EQ(chosen.pageDetaches, 7u);
+    EXPECT_EQ(chosen.peakArenaCells, 80u);
+    EXPECT_EQ(chosen.induction.obligations, 6);
+    EXPECT_EQ(chosen.lopoPass2, 2);
+    EXPECT_EQ(chosen.background, 0);
+    EXPECT_EQ(chosen.bestError, 0);
+}
+
 TEST(CellArenaTest, Milestone9_BlackIsTheSecondBackground)
 {
     GridPairs train {
@@ -1402,6 +1433,7 @@ TEST(CellArenaTest, Milestone9_BlackIsTheSecondBackground)
     auto result = synthesizePrograms(train, {}, &tel);
     ASSERT_FALSE(result.empty()) << tel.bestProgram;
     EXPECT_EQ(tel.background, 0) << result.front().dsl;
+    EXPECT_EQ(tel.backgroundAttempts, 2);
     EXPECT_EQ(result.front().program.forcedBg, 0);
     EXPECT_EQ(replayGridProgramJson(programToJson(result.front().program), input), expected) << result.front().dsl;
 }
@@ -1527,6 +1559,80 @@ TEST(CellArenaTest, Milestone7_CanvasLearnsASelfSimilarPattern)
     ASSERT_FALSE(programs.empty());
     auto [x, y] = pair({ { 6, 6, 0 }, { 6, 0, 0 }, { 0, 6, 6 } });
     EXPECT_EQ(replayGridProgramJson(programToJson(programs.front().program), x), y) << programs.front().dsl;
+}
+
+TEST(CellArenaTest, OwnerEditsInvalidateOnlyTheEditedSnapshot)
+{
+    CellArena a;
+    a.loadGrid({ { 2, 0, 3 } }, ParseMode::Parts4, true, 0);
+    auto pixels = a.get(a.activeScene(), "pixels").items;
+    auto owner = a.get(pixels.back(), "owner");
+    ASSERT_FALSE(owner.isEmpty());
+    ASSERT_EQ(a.get(pixels.front(), "seenRight"), owner);
+    auto copy = a;
+    copy.erase(pixels.back(), "owner");
+    EXPECT_FALSE(copy.has(pixels.front(), "seenRight"));
+    EXPECT_EQ(a.get(pixels.front(), "seenRight"), owner);
+    copy.set(pixels.back(), "owner", owner);
+    EXPECT_EQ(copy.get(pixels.front(), "seenRight"), owner);
+    copy.set(pixels.front(), "index", Val::makeInt(2));
+    EXPECT_FALSE(copy.has(pixels.front(), "seenRight"));
+    EXPECT_EQ(copy.get(pixels.front(), "seenLeft"), a.get(pixels.front(), "owner"));
+}
+
+TEST(CellArenaTest, RollbackDiscardsSpeculativeRelationColumns)
+{
+    CellArena a;
+    a.loadGrid({ { 2, 0, 2 } }, ParseMode::Parts4, true, 0);
+    auto pixels = a.get(a.activeScene(), "pixels").items;
+    ASSERT_EQ(pixels.size(), 3u);
+    auto cp = a.checkpoint();
+    a.set(pixels.back(), "color", Val::makeInt(3));
+    EXPECT_FALSE(a.has(pixels[1], "rowBridge"));
+    a.rollback(cp);
+    EXPECT_TRUE(a.perceptsValid());
+    EXPECT_EQ(a.get(pixels[1], "rowBridge").asInt(), 2);
+
+    auto version = a.sceneVersion();
+    cp = a.checkpoint();
+    auto nested = a.checkpoint();
+    a.rollback(nested);
+    a.loadGrid({ { 4, 0, 4 } });
+    a.rollback(cp);
+    EXPECT_EQ(a.get(a.activeScene(), "pixels").items, pixels);
+    EXPECT_EQ(a.sceneVersion(), version);
+}
+
+TEST(CellArenaTest, RelationsAsData_CatalogueTermsEvaluateOnAFrame)
+{
+    using namespace infocell::cells::relations;
+    auto term = [](const std::string& slot) {
+        for (const auto& r : catalogue())
+            if (r.slot == slot)
+                return r.term;
+        return RelPtr {};
+    };
+    Frame f;
+    f.w = 5, f.h = 1, f.bg = 0;
+    f.pixels = { 11, 12, 13, 14, 15 };
+    f.owners.assign(5, 0);
+    std::vector<int> colors { 3, 0, 0, 3, 0 };
+    Rel stationary;
+    stationary.kind = Rel::Ray;
+    EXPECT_EQ(evaluate(stationary, f, colors), Column(5, kNone));
+    stationary.stop = Stop::Foreground;
+    EXPECT_EQ(evaluate(stationary, f, colors), Column(5, kNone));
+    ASSERT_TRUE(term("rowBridge"));
+    ASSERT_TRUE(term("mirrorXColor"));
+    ASSERT_TRUE(term("bounce"));
+    EXPECT_EQ(evaluate(Rel {}, f, colors), Column(5, kNone));
+    EXPECT_EQ(evaluate(*term("rowBridge"), f, {}), Column(5, kNone));
+    EXPECT_EQ(evaluate(*term("rowBridge"), f, { 3 }), Column(5, kNone));
+    EXPECT_EQ(evaluate(*term("rowBridge"), f, colors), (Column { kNone, 3, 3, kNone, kNone }));
+    EXPECT_EQ(evaluate(*term("mirrorXColor"), f, colors), (Column { 15, 14, 13, 12, 11 }));
+    f.sw = 2, f.sh = 1;
+    f.sourcePixels = { 21, 22 };
+    EXPECT_EQ(evaluate(*term("bounce"), f, colors), (Column { 21, 22, 22, 21, 21 }));
 }
 
 } // namespace

@@ -880,6 +880,41 @@ std::optional<GridData> predictWithArm(const OpProgram& prog, const GridData& in
     return arena.extractGrid();
 }
 
+static void addExecutionWork(SynthTelemetry& total, const SynthTelemetry& run)
+{
+    total.vmTicks += run.vmTicks;
+    total.producerAttempts += run.producerAttempts;
+    total.replayed += run.replayed;
+    total.pageDetaches += run.pageDetaches;
+    total.parseUs += run.parseUs;
+    total.selectUs += run.selectUs;
+    total.branchUs += run.branchUs;
+    total.hashUs += run.hashUs;
+    total.replayUs += run.replayUs;
+    total.peakArenaCells = std::max(total.peakArenaCells, run.peakArenaCells);
+}
+
+void SynthTelemetry::addBackgroundWork(const SynthTelemetry& other)
+{
+    addExecutionWork(*this, other);
+    backgroundAttempts += other.backgroundAttempts;
+    statesExpanded += other.statesExpanded;
+    candidatesGenerated += other.candidatesGenerated;
+    foldStates += other.foldStates;
+    foldCandidates += other.foldCandidates;
+    projectedIslands += other.projectedIslands;
+    slackSteps += other.slackSteps;
+    deepestRound = std::max(deepestRound, other.deepestRound);
+    exhausted |= other.exhausted;
+    induction.termsIndexed += other.induction.termsIndexed;
+    induction.obligations += other.induction.obligations;
+    induction.solved += other.induction.solved;
+    induction.toolFinderCalls += other.induction.toolFinderCalls;
+    induction.toolFinderHits += other.induction.toolFinderHits;
+    for (const auto& [key, count] : other.induction.residuals)
+        induction.residuals[key] += count;
+}
+
 static std::vector<SynthCandidate> synthesizeOn(const GridPairs& train, const SynthConfig& cfg, SynthTelemetry& tel, std::optional<int> forced)
 {
     tel     = { };
@@ -887,6 +922,7 @@ static std::vector<SynthCandidate> synthesizeOn(const GridPairs& train, const Sy
     auto background   = [&](const GridPairs& pairs) { return forced ? *forced : consensus(pairs); };
     ParsedCache cache = buildParsedCache(train, background(train), tel);
     tel.background    = cache.bg;
+    tel.backgroundAttempts = 1;
     auto caps         = capabilitiesFor(cfg);
     std::vector<size_t> allIdx(train.size());
     std::iota(allIdx.begin(), allIdx.end(), 0);
@@ -904,16 +940,7 @@ static std::vector<SynthCandidate> synthesizeOn(const GridPairs& train, const Sy
             auto programs = synthesizeCore(rest, caps, fold, background(rest), &cache, &foldIdx);
             tel.foldStates += fold.statesExpanded;
             tel.foldCandidates += fold.candidatesGenerated;
-            tel.vmTicks += fold.vmTicks;
-            tel.producerAttempts += fold.producerAttempts;
-            tel.replayed += fold.replayed;
-            tel.pageDetaches += fold.pageDetaches;
-            tel.parseUs += fold.parseUs;
-            tel.selectUs += fold.selectUs;
-            tel.branchUs += fold.branchUs;
-            tel.hashUs += fold.hashUs;
-            tel.replayUs += fold.replayUs;
-            tel.peakArenaCells = std::max(tel.peakArenaCells, fold.peakArenaCells);
+            addExecutionWork(tel, fold);
             std::vector<GridData> distinct;
             std::set<std::string> hits;
             int rank = 0;
@@ -981,16 +1008,13 @@ std::vector<SynthCandidate> synthesizePrograms(const GridPairs& train, const Syn
         return { };
     auto found = synthesizeOn(train, cfg, tel, std::nullopt);
     auto black = [](const auto& pair) { return std::any_of(pair.first.begin(), pair.first.end(), [](auto& row) { return std::find(row.begin(), row.end(), 0) != row.end(); }); };
-    if (!found.empty() || consensus(train) == 0 || !std::all_of(train.begin(), train.end(), black))
+    if (!found.empty() || tel.background == 0 || !std::all_of(train.begin(), train.end(), black))
         return found;
     SynthTelemetry second;
     found = synthesizeOn(train, cfg, second, 0);
-    if (!found.empty() || second.bestError < tel.bestError)
+    if (!found.empty() || (second.bestError >= 0 && (tel.bestError < 0 || second.bestError < tel.bestError)))
         std::swap(tel, second);
-    for (auto field : { &SynthTelemetry::parseUs, &SynthTelemetry::selectUs, &SynthTelemetry::branchUs, &SynthTelemetry::hashUs, &SynthTelemetry::replayUs })
-        tel.*field += second.*field;
-    for (auto field : { &SynthTelemetry::statesExpanded, &SynthTelemetry::candidatesGenerated })
-        tel.*field += second.*field;
+    tel.addBackgroundWork(second);
     return found;
 }
 

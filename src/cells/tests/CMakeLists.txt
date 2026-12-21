@@ -54,3 +54,5 @@ PRIVATE
     cells-lib
     gtest::gtest
 )
+
+add_test(NAME CellArenaTest COMMAND CellArenaTest)

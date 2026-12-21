@@ -1,50 +1,18 @@
 import argparse
 import concurrent.futures
-import hashlib
 import json
 import os
-import re
 import statistics
 import subprocess
 import time
 from collections import Counter
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
+if __package__:
+    from .arc_splits import ARC1, ROOT, split
+else:
+    from arc_splits import ARC1, ROOT, split
+
 CLI = os.environ.get("INFOCELL_CLI", str(ROOT / "build" / "Release" / "bin" / "infocell-cli.exe"))
-ARC1 = ROOT.parent / "ARC-AGI" / "data" / "training"
-ARC2 = ROOT.parent / "ARC-AGI-2" / "data"
-DEV_BASE = ROOT / "build" / "arc2-relations-dev.jsonl"
-
-
-def ids_in(folder):
-    return sorted(f[:-5] for f in os.listdir(folder) if f.endswith(".json"))
-
-
-def split(mode):
-    if mode == "dev":
-        return [json.loads(line)["task"] for line in DEV_BASE.read_text().splitlines() if line.strip()], ARC2 / "training"
-    if mode == "sealed":
-        old = set(ids_in(ARC1))
-        new = [t for t in ids_in(ARC2 / "training") if t not in old]
-        new.sort(key=lambda t: hashlib.sha256(f"arc2-holdout:{t}".encode()).hexdigest())
-        assert len(new) == 609
-        return new[:200], ARC2 / "training"
-    if mode == "holdout":
-        used = set(split("dev")[0]) | set(split("sealed")[0]) | set(ids_in(ARC1))
-        ids = [t for t in ids_in(ARC2 / "training") if t not in used]
-        assert len(ids) == 134
-        return ids, ARC2 / "training"
-    if mode == "arc1":
-        return ids_in(ARC1), ARC1
-    if mode == "arc2":
-        return ids_in(ARC2 / "training"), ARC2 / "training"
-    if mode == "official":
-        seen = set(re.findall(r"ARC-2 evaluation ([a-f0-9]{8}) ", (ROOT / "notes.txt").read_text()))
-        ids = [t for t in ids_in(ARC2 / "evaluation") if t not in seen]
-        assert len(ids) == 119
-        return ids, ARC2 / "evaluation"
-    raise ValueError(mode)
 
 
 def run_batch(folder, part, arm, budget, matched=False):
@@ -62,7 +30,8 @@ def run_batch(folder, part, arm, budget, matched=False):
 
 
 def explained(rows):
-    values = [1 - r["best_error"] / r["start_error"] for r in rows if r["test"] != "correct" and r.get("start_error", 0) > 0]
+    values = [1 - r["best_error"] / r["start_error"] for r in rows
+              if r["test"] != "correct" and r.get("start_error", 0) > 0 and r.get("best_error", -1) >= 0]
     return round(statistics.median(values), 3) if values else 0.0
 
 
@@ -89,7 +58,7 @@ def run_arm(mode, arm, budget, workers, chunk, matched=False):
         "none": c["none"],
         "errors": c["error"],
         **{k: sum(r.get(k, 0) for r in rows) for k in (
-            "vm_ticks", "producer_attempts", "replays", "lopo_states", "lopo_candidates",
+            "background_attempts", "vm_ticks", "producer_attempts", "replays", "lopo_states", "lopo_candidates",
             "lopo_top1", "lopo_pass2", "lopo_coverage", "budget_exhausted",
             "page_detaches", "parse_us", "select_us", "branch_us", "hash_us", "replay_us"
         )},
@@ -107,6 +76,8 @@ def run_arm(mode, arm, budget, workers, chunk, matched=False):
     baseline = ROOT / "build" / "explain-dev-ci_wave3.jsonl"
     if mode == "dev" and baseline.exists():
         misses = [json.loads(line) for line in baseline.read_text().splitlines() if line.strip()]
+        if Counter(r["task"] for r in misses) != Counter(ids):
+            raise ValueError(f"Loop baseline does not match the development split in {baseline}")
         def changes_shape(task):
             pairs = json.loads((folder / f"{task}.json").read_text())["train"]
             def shape(grid):
@@ -130,10 +101,22 @@ def run_arm(mode, arm, budget, workers, chunk, matched=False):
     return summary
 
 
+def depth_rows(stdout, seed, per_depth):
+    records = [json.loads(line) for line in stdout.splitlines() if line.startswith("{")]
+    rows = [r for r in records if "family" in r]
+    summaries = [r for r in records if r.get("split") == "depth"]
+    expected = {f"depth{i}": per_depth for i in range(1, 5)}
+    if (len(summaries) != 1 or summaries[0].get("seed") != seed
+            or summaries[0].get("total") != len(rows)
+            or Counter(r["family"] for r in rows) != expected):
+        raise RuntimeError(f"Incomplete depth benchmark for seed {seed}")
+    return [dict(r, seed=seed) for r in rows]
+
+
 def run_depth(arm, workers, per_depth, seeds):
     def one(seed):
         out = subprocess.run([CLI, "cellgraph", "--recovery", str(per_depth), "--split", "depth", "-d", str(ARC1), "--arm", arm, "--seed", str(seed)], check=True, capture_output=True, text=True)
-        return [json.loads(line) for line in out.stdout.splitlines() if line.startswith("{")][:-1]
+        return depth_rows(out.stdout, seed, per_depth)
 
     t0 = time.time()
     with concurrent.futures.ThreadPoolExecutor(workers) as ex:

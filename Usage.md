@@ -74,6 +74,11 @@ Viewer in the browser: `python tools/web/server.py`, then http://127.0.0.1:8765 
 
 ## Solver (experimental)
 
+Start with the [CellGraph roadmap](doc/CellGraphNextPlan.md) and [execution contract](doc/CellGraphExecutionContract.md).
+The Loop and CellGraph benchmarks share the 275 training task IDs in `tools/explain/arc2-dev.txt`.
+Run `python tools/explain/bench_cellgraph.py dev --arms D --budget 64` after building the CLI.
+The optional Loop overlap report uses `build/explain-dev-ci_wave3.jsonl` when available.
+
 ```
 infocell-cli solve -p ../ARC-AGI/data/training
 infocell-cli explain ../ARC-AGI/data/training/007bbfb7.json --depth 4 --beam 2000
@@ -89,5 +94,7 @@ infocell-cli vocabulary
 - Change log and scores: [doc/SolverRules.md](doc/SolverRules.md)
 
 ## Tests
+
+Build `CellArenaTest` and run `ctest --test-dir build/Release -R "^CellArenaTest$" --output-on-failure --no-tests=error` for the focused suite.
 
 `cellstest`, `CellArenaTest`, `ToolFinderTest` and `arctest` in `build/Release/bin/`.

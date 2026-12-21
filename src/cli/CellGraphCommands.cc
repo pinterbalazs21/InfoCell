@@ -224,6 +224,7 @@ void addCellGraphCommands(CLI::App& app)
                     rec["states_expanded"]      = tel.statesExpanded;
                     rec["peak_arena_cells"]     = tel.peakArenaCells;
                     rec["bindings_consumed"]    = 0;
+                    rec["background_attempts"]  = tel.backgroundAttempts;
                     rec["vm_ticks"]             = tel.vmTicks;
                     rec["producer_attempts"]    = tel.producerAttempts;
                     rec["replays"]              = tel.replayed;

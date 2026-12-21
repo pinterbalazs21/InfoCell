@@ -1,4 +1,30 @@
-# CellGraph: review of Milestones 4–6 and the next plan
+# CellGraph roadmap for ARC-AGI-2
+
+Updated 2026-12-21 on `cellgraph`. Aim for exact solutions on every eligible task with symbolic, replayable programs. The next experiment tests whether the learner can reconstruct missing relations.
+
+## What changed the priority
+
+| Measure | Milestone 6 | Milestone 10 |
+|---|---:|---:|
+| CellGraph dev solves / 275 | 15 | 27 |
+| Loop ∪ CellGraph dev solves | 116 | 116 |
+| CellGraph official solves / 119, reported aggregate | 0 | 0 |
+
+The working tree reproduced 27 dev solves at budget 64, with 26 first choices, 248 abstentions and zero wrong. Of those solves, 25 overlap the cached Loop baseline. The union is an upper bound until one selector actually chooses at most two answers per task. [Milestone 10](CellGraphMilestone10.md) also reports 121/140 recoveries for one rule and 13/140 for four. That gap deserves a separate experiment from relation invention.
+
+## Next experiments in order
+
+1. **R1 — Finish the runtime check.** Against `2142e14`, all 41 column hashes matched on 1,718 ARC-1 training inputs × four parse modes × original and 7×6 blank canvas (52,665,484 reads including missing values and reference IDs). The final paired probe took 6.95 vs 6.80 CPU seconds. Repeat with the full solver at budget 64 and compare individual dev predictions and median CPU across paired runs. Require no lost solves, no extra wrong answers and at most 10% more CPU. Both background attempts now count toward work.
+2. **R2 — Recover hidden families.** Disable one family at a time in selectors, sources, caches and aliases. First reproduce the reported denominator of 92 dependent solves and count each task once in the overall rate. Rebuild terms inside each training fold. Charge for constants, directions, arity and search breadth. Serialize the actual term and replay it on new inputs. Keep distinct alternatives for indistinguishable training observations. Target at least 70% recovery and zero additional wrong answers. Below 40%, inspect the failures before expanding the grammar.
+3. **Test composition separately.** Freeze new generated program structures and seeds. Compare three runs at equal cost with the same inputs. Supply the correct relations, then the correct intermediate scene, then neither. The improvement from each hint separates missing vocabulary from failed sequencing. First target 26/140 at depth four with at most six wrong, preserving depth-one recovery. Use the existing depth suite for regression only.
+4. **R3 — Prune by evidence.** Remove a hand relation only after a paired run shows that its replacement preserves individual solves, precision and runtime. Keep specialized implementations as test references until parity holds. Retain Loop as a baseline. Measure a real combined top-two policy, including lost solves and extra wrong answers.
+5. **R4–R5 — Reuse and transfer.** Promote a term only if it saves total description length on separate training tasks after charging its definition. Add a constructor only for a recurring class of unexplained cases. Freeze the library and selection policy before transfer checks. Treat previously consulted splits as validation. Reserve official aggregate scoring for milestones.
+
+**Pause** new task-specific slots, larger beams, broad Loop retirement and library mining until the corresponding experiment justifies them. Track exact solves, wrong predictions, abstentions, runtime and added coverage separately. No extrapolation from training coverage establishes a path to 100%.
+
+<details>
+<summary>Historical review of Milestones 4–6 and the original plan through Milestone 10</summary>
+
 
 Date: 2026-12-20. Reviewed commits: `d709cfe` (Milestone 4, 5) and `d56c8b9` (Milestone 6). Goal: 100% on the ARC-2 evaluation set at low CPU. Milestone 7 is done: see [its report](CellGraphMilestone7.md). Section 1 and 3 numbers are from before it.
 
@@ -128,3 +154,5 @@ Milestone 7, in this order: holdout and depth benchmark, then the canvas. The fi
 - AlexNot: `doc/AlexNot2026.pdf` (score, CPU cost, ablations).
 - Neural scores: [ARC Prize 2025 report](https://arxiv.org/html/2601.10904), [2026 survey](https://arxiv.org/html/2603.13372), [leaderboard mirror](https://pydantic.dev/models/benchmarks/arc_agi_2/). Read as search summaries, not checked in detail.
 - Arena numbers: [Milestone 4](CellGraphMilestone4.md), [5](CellGraphMilestone5.md), [6](CellGraphMilestone6.md), and a temporary probe on dev.
+
+</details>

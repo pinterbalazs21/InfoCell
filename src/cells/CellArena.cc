@@ -11,6 +11,7 @@
 #include <tuple>
 #include <utility>
 
+#include "CellGraphRelations.h"
 #include "Cells.h"
 #include "Op.h"
 #include "OpActivator.h"
@@ -220,19 +221,15 @@ void CellArena::initStandardSymbols()
     m_sColor          = findSlot("color");
     m_sIndex          = findSlot("index");
     m_sSceneOwner     = findSlot("sceneOwner");
-    m_sBridgeColor    = findSlot("bridgeColor");
-    m_sRowBridge      = findSlot("rowBridge");
-    m_sColBridge      = findSlot("columnBridge");
-    m_sDiagBridge     = findSlot("diagonalBridge");
-    m_sAntiDiagBridge = findSlot("antiDiagonalBridge");
-    m_sPixelRefs      = { internSlot("seenLeft"), internSlot("seenRight"), internSlot("seenUp"), internSlot("seenDown"), internSlot("touching"), internSlot("boxOf"), internSlot("hole"),
-                          internSlot("seenUpLeft"), internSlot("seenUpRight"), internSlot("seenDownLeft"), internSlot("seenDownRight") };
-    m_sPixelColors    = { internSlot("mirrorXColor"), internSlot("mirrorYColor"), internSlot("halfTurnColor"), internSlot("transposeColor"),
-                          internSlot("leftColor"), internSlot("rightColor"), internSlot("upColor"), internSlot("downColor"),
-                          internSlot("upLeftColor"), internSlot("upRightColor"), internSlot("downLeftColor"), internSlot("downRightColor") };
-    for (size_t i = 0; i < kPixelLinks; ++i)
-        m_sPixelLinks[i] = internSlot(kLinkSlots[i]);
-    m_sPeriodColor = internSlot("periodColor");
+    {
+        std::vector<SlotId> slots;
+        for (const auto& r : relations::catalogue())
+            slots.push_back(internSlot(r.slot));
+        auto table = std::make_shared<std::vector<int16_t>>(static_cast<size_t>(*std::max_element(slots.begin(), slots.end())) + 1, int16_t(-1));
+        for (size_t i = 0; i < slots.size(); ++i)
+            (*table)[slots[i]] = static_cast<int16_t>(i);
+        m_relationOfSlot = std::move(table);
+    }
     m_sSource = internSlot("source");
     m_sPixels = internSlot("pixels");
     if (m_byType->size() < m_symbols->typeNames.size()) {
@@ -286,8 +283,10 @@ size_t CellArena::sharedPageCountWith(const CellArena& other) const
 
 CellArena::Checkpoint CellArena::checkpoint()
 {
+    Checkpoint cp { m_numCells, m_journal.size(), m_epoch, m_sceneVersion, m_gridPixelEpoch,
+                    m_perceptsStale, m_journaling, m_writes.size() };
     m_journaling = true;
-    return Checkpoint { m_numCells, m_journal.size(), m_epoch };
+    return cp;
 }
 
 void CellArena::rollback(const Checkpoint& cp)
@@ -334,7 +333,12 @@ void CellArena::rollback(const Checkpoint& cp)
         if (m_pages.size() > reqPages) m_pages.resize(reqPages);
     }
     m_epoch = cp.savedEpoch;
-    if (m_journal.empty()) m_journaling = false;
+    m_sceneVersion = cp.sceneVersion;
+    m_gridPixelEpoch = cp.pixelEpoch;
+    m_perceptsStale = cp.perceptsStale;
+    m_journaling = cp.journaling;
+    if (m_writes.size() > cp.writePos) m_writes.resize(cp.writePos);
+    m_relationCaches = {};
 }
 
 void CellArena::clearJournal()
@@ -423,124 +427,6 @@ TypeId CellArena::typeOf(CellId c) const
     return alive(c) ? record(c).type : kNullType;
 }
 
-int CellArena::bridgeSlotIndex(SlotId s) const
-{
-    if (s == m_sBridgeColor) return 0;
-    if (s == m_sRowBridge) return 1;
-    if (s == m_sColBridge) return 2;
-    if (s == m_sDiagBridge) return 3;
-    if (s == m_sAntiDiagBridge) return 4;
-    return -1;
-}
-
-void CellArena::ensureBridgeCache(CellId gridCell) const
-{
-    if (m_bridgeCache && m_bridgeCache->grid == gridCell && m_bridgeCache->sceneVersion == m_sceneVersion && m_bridgeCache->pixelEpoch == m_gridPixelEpoch) {
-        return;
-    }
-    auto cache          = std::make_shared<BridgeCache>();
-    cache->grid         = gridCell;
-    cache->sceneVersion = m_sceneVersion;
-    cache->pixelEpoch   = m_gridPixelEpoch;
-    auto gOpt           = extractGrid(gridCell);
-    if (gOpt && !gOpt->empty() && !(*gOpt)[0].empty()) {
-        const GridData& g = *gOpt;
-        int h             = static_cast<int>(g.size());
-        int w             = static_cast<int>(g[0].size());
-        int bg            = static_cast<int>(get(gridCell, "bg").asInt(0));
-        cache->slots.assign(static_cast<size_t>(w * h), { -1, -1, -1, -1, -1 });
-        auto connect = [&](int dx, int dy, int slotIdx) {
-            auto inside = [=](int x, int y) { return x >= 0 && y >= 0 && x < w && y < h; };
-            for (int j = 0; j < h; ++j)
-                for (int i = 0; i < w; ++i) {
-                    if (inside(i - dx, j - dy))
-                        continue;
-                    int last = bg;
-                    for (int x = i, y = j; inside(x, y); x += dx, y += dy) {
-                        if (g[y][x] == bg)
-                            continue;
-                        if (last == g[y][x]) {
-                            for (int u = x - dx, v = y - dy; inside(u, v) && g[v][u] == bg; u -= dx, v -= dy) {
-                                auto& entry   = cache->slots[static_cast<size_t>(v * w + u)];
-                                entry[slotIdx] = static_cast<int8_t>(last);
-                                if (entry[0] < 0)
-                                    entry[0] = static_cast<int8_t>(last);
-                            }
-                        }
-                        last = g[y][x];
-                    }
-                }
-        };
-        connect(1, 0, 1);
-        connect(0, 1, 2);
-        connect(1, 1, 3);
-        connect(1, -1, 4);
-    }
-    m_bridgeCache = std::move(cache);
-}
-
-constexpr int kLookX[] = { -1, 1, 0, 0, -1, 1, -1, 1 };
-constexpr int kLookY[] = { 0, 0, -1, 1, -1, -1, 1, 1 };
-
-const CellArena::PixelRelations& CellArena::ensurePixelRelations(CellId gridCell) const
-{
-    auto current = [&](const auto& r) { return r && r->grid == gridCell && r->sceneVersion == m_sceneVersion; };
-    if (current(m_pixelRelations[1]))
-        std::swap(m_pixelRelations[0], m_pixelRelations[1]);
-    if (current(m_pixelRelations[0]))
-        return *m_pixelRelations[0];
-    auto rel          = std::make_shared<PixelRelations>();
-    rel->grid         = gridCell;
-    rel->sceneVersion = m_sceneVersion;
-    rel->width        = static_cast<int>(get(gridCell, "width").asInt(0));
-    rel->pixels       = get(gridCell, "pixels").items;
-    rel->refs.assign(rel->pixels.size(), {});
-    int w = rel->width, h = w ? static_cast<int>(rel->pixels.size()) / w : 0;
-    SlotId ownerSlot = findSlot("owner");
-    std::vector<CellId> owner(rel->pixels.size(), kNullCell);
-    for (size_t i = 0; i < rel->pixels.size(); ++i)
-        owner[i] = get(rel->pixels[i], ownerSlot).asRef();
-    for (int y = 0; y < h; ++y)
-        for (int x = 0; x < w; ++x) {
-            auto& refs = rel->refs[static_cast<size_t>(y * w + x)];
-            CellId own = owner[static_cast<size_t>(y * w + x)];
-            bool one   = true;
-            for (int d = 0; d < 8; ++d)
-                for (int u = x + kLookX[d], v = y + kLookY[d]; u >= 0 && v >= 0 && u < w && v < h; u += kLookX[d], v += kLookY[d]) {
-                    CellId other = owner[static_cast<size_t>(v * w + u)];
-                    if (other == kNullCell || other == own)
-                        continue;
-                    refs[static_cast<size_t>(d < 4 ? d : d + 3)] = other;
-                    if (d < 4 && std::abs(u - x) + std::abs(v - y) == 1) {
-                        one     = one && (refs[4] == kNullCell || refs[4] == other);
-                        refs[4] = other;
-                    }
-                    break;
-                }
-            if (!one)
-                refs[4] = kNullCell;
-        }
-    std::vector<int64_t> boxArea(rel->pixels.size(), INT64_MAX);
-    for (CellId o : inScene(gridCell, "Object")) {
-        int64_t l = get(o, "left").asInt(), t = get(o, "top").asInt(), r = get(o, "right").asInt(), b = get(o, "bottom").asInt();
-        int64_t area = (r - l + 1) * (b - t + 1);
-        for (int64_t y = std::max<int64_t>(t, 0); y <= b && y < h; ++y)
-            for (int64_t x = std::max<int64_t>(l, 0); x <= r && x < w; ++x) {
-                auto i = static_cast<size_t>(y * w + x);
-                if (owner[i] == o || area > boxArea[i])
-                    continue;
-                rel->refs[i][5] = area == boxArea[i] ? kNullCell : o;
-                boxArea[i]      = area;
-            }
-    }
-    for (CellId hole : inScene(gridCell, "Hole"))
-        for (CellId px : get(hole, "pixels").items)
-            if (auto i = get(px, m_sIndex).asInt(-1); i >= 0 && static_cast<size_t>(i) < rel->refs.size())
-                rel->refs[static_cast<size_t>(i)][6] = hole;
-    m_pixelRelations[1] = std::exchange(m_pixelRelations[0], std::move(rel));
-    return *m_pixelRelations[0];
-}
-
 bool CellArena::isLinkSlot(std::string_view slot)
 {
     return std::find(kLinkSlots.begin(), kLinkSlots.end(), slot) != kLinkSlots.end();
@@ -561,168 +447,119 @@ const std::vector<CellId>& CellArena::itemsOf(CellId c, SlotId s) const
     return kNone;
 }
 
-Val CellArena::pixelLink(CellId c, size_t link) const
+std::shared_ptr<const relations::Frame> CellArena::relationFrame(CellId grid, CellId source) const
 {
-    CellId grid = get(c, m_sSceneOwner).asRef(), source = sourceOf(grid);
-    if (source == kNullCell)
-        return Val::empty();
-    SlotId sWidth = findSlot("width"), sHeight = findSlot("height");
-    int w = static_cast<int>(get(grid, sWidth).asInt()), h = static_cast<int>(get(grid, sHeight).asInt());
-    int sw = static_cast<int>(get(source, sWidth).asInt()), sh = static_cast<int>(get(source, sHeight).asInt());
-    int index = static_cast<int>(get(c, m_sIndex).asInt());
-    if (w <= 0 || h <= 0 || sw <= 0 || sh <= 0)
-        return Val::empty();
-    int x = index % w, y = index / w;
-    auto pixel = [&](int u, int v) {
-        return u < 0 || v < 0 || u >= sw || v >= sh ? Val::empty() : Val::makeRef(itemsOf(source, m_sPixels)[static_cast<size_t>(v * sw + u)]);
-    };
-    switch (link) {
-    case 0: return pixel(x % sw, y % sh);
-    case 1:
-        if (w % sw == 0 && h % sh == 0)
-            return pixel(x / (w / sw), y / (h / sh));
-        if (sw % w == 0 && sh % h == 0)
-            return pixel(x * (sw / w), y * (sh / h));
-        return Val::empty();
-    case 2: return (w - sw) % 2 || (h - sh) % 2 ? Val::empty() : pixel(x - (w - sw) / 2, y - (h - sh) / 2);
-    case 3: {
+    auto f        = std::make_shared<relations::Frame>();
+    SlotId sWidth = findSlot("width"), sHeight = findSlot("height"), sLeft = findSlot("left"), sOwner = findSlot("owner");
+    f->w          = static_cast<int>(get(grid, sWidth).asInt(0));
+    for (CellId px : itemsOf(grid, m_sPixels)) {
+        f->pixels.push_back(px);
+        f->owners.push_back(get(px, sOwner).asRef());
+    }
+    f->h  = f->w ? static_cast<int>(f->pixels.size()) / f->w : 0;
+    f->bg = static_cast<int>(get(grid, "bg").asInt(0));
+    for (CellId o : inScene(grid, "Object"))
+        f->objects.push_back({ o, get(o, "left").asInt(), get(o, "top").asInt(), get(o, "right").asInt(), get(o, "bottom").asInt() });
+    for (CellId hole : inScene(grid, "Hole")) {
+        std::vector<int64_t> members;
+        for (CellId px : itemsOf(hole, m_sPixels))
+            members.push_back(get(px, m_sIndex).asInt(-1));
+        f->holes.emplace_back(hole, std::move(members));
+    }
+    if (source != kNullCell) {
+        f->sw = static_cast<int>(get(source, sWidth).asInt());
+        f->sh = static_cast<int>(get(source, sHeight).asInt());
+        for (CellId px : itemsOf(source, m_sPixels))
+            f->sourcePixels.push_back(px);
+        if (f->sw <= 0 || f->sh <= 0 || f->sourcePixels.size() < static_cast<size_t>(f->sw * f->sh))
+            f->sw = f->sh = 0;
         auto panels = inScene(source, "Panel");
-        if (panels.size() != static_cast<size_t>(w * h))
-            return Val::empty();
-        SlotId left = findSlot("left");
-        auto first  = get(panels.front(), left);
-        auto rows   = std::count_if(panels.begin(), panels.end(), [&](CellId p) { return get(p, left) == first; });
-        return rows == h ? Val::makeRef(panels[static_cast<size_t>(index)]) : Val::empty();
-    }
-    case 4: return Val::makeInt(x / sw);
-    case 5: return Val::makeInt(y / sh);
-    case 6: return pixel((x / sw) % 2 ? sw - 1 - x % sw : x % sw, (y / sh) % 2 ? sh - 1 - y % sh : y % sh);
-    case 7: return pixel(y % sw, x % sh);
-    default:
-        for (int gap : { 0, 1 }) {
-            int across = (sw + gap) / (w + gap), down = (sh + gap) / (h + gap), k = static_cast<int>(link) - 8;
-            if (across * (w + gap) != sw + gap || down * (h + gap) != sh + gap || across * down < 2 || across * down > 4)
-                continue;
-            return k < across * down ? pixel(x + k % across * (w + gap), y + k / across * (h + gap)) : Val::empty();
+        if (!panels.empty()) {
+            auto first = get(panels.front(), sLeft);
+            auto rows  = std::count_if(panels.begin(), panels.end(), [&](CellId p) { return get(p, sLeft) == first; });
+            if (panels.size() % static_cast<size_t>(rows) == 0) {
+                f->ph = static_cast<int>(rows);
+                f->pw = static_cast<int>(panels.size() / static_cast<size_t>(rows));
+                f->panels.assign(panels.begin(), panels.end());
+            }
         }
-        return Val::empty();
     }
+    return f;
 }
 
-std::vector<int8_t> periodicPattern(const std::vector<int>& g, int w, int h)
+Val CellArena::relationValue(CellId c, size_t relation) const
 {
-    std::array<int, 10> present {};
-    for (int c : g)
-        if (c >= 0 && c < 10)
-            ++present[static_cast<size_t>(c)];
-    std::vector<int8_t> out;
-    for (int mask = -1; mask < 10; ++mask) {
-        if (mask >= 0 && !present[static_cast<size_t>(mask)])
-            continue;
-        auto periodic = [&](int period, int lines, int length, auto&& at) {
-            std::vector<int> first(static_cast<size_t>(period));
-            for (int line = 0; line < lines; ++line) {
-                std::fill(first.begin(), first.end(), -1);
-                for (int i = 0; i < length; ++i) {
-                    int c = at(line, i);
-                    if (c == mask)
-                        continue;
-                    auto& v = first[static_cast<size_t>(i % period)];
-                    if (v >= 0 && v != c)
-                        return false;
-                    v = c;
-                }
-            }
-            return true;
-        };
-        std::vector<char> across(static_cast<size_t>(w + 1)), down(static_cast<size_t>(h + 1));
-        for (int pw = 1; pw <= w; ++pw)
-            across[static_cast<size_t>(pw)] = periodic(pw, h, w, [&](int y, int x) { return g[static_cast<size_t>(y * w + x)]; });
-        for (int ph = 1; ph <= h; ++ph)
-            down[static_cast<size_t>(ph)] = periodic(ph, w, h, [&](int x, int y) { return g[static_cast<size_t>(y * w + x)]; });
-        int best = INT32_MAX;
-        for (int ph = 1; ph <= h; ++ph)
-            for (int pw = 1; pw <= w; ++pw) {
-                if (!across[static_cast<size_t>(pw)] || !down[static_cast<size_t>(ph)] || ph * pw >= best || ph * pw < 2 || 2 * ph * pw > w * h)
-                    continue;
-                std::vector<int8_t> cell(static_cast<size_t>(ph * pw), -1);
-                bool ok = true;
-                for (int y = 0; y < h && ok; ++y)
-                    for (int x = 0; x < w && ok; ++x) {
-                        int c = g[static_cast<size_t>(y * w + x)];
-                        if (c == mask)
-                            continue;
-                        auto& v = cell[static_cast<size_t>(y % ph * pw + x % pw)];
-                        ok      = v < 0 || v == c;
-                        v       = static_cast<int8_t>(c);
-                    }
-                if (!ok || std::find(cell.begin(), cell.end(), -1) != cell.end() || std::all_of(cell.begin(), cell.end(), [&](int8_t v) { return v == cell.front(); }))
-                    continue;
-                best = ph * pw;
-                out.resize(g.size());
-                for (int y = 0; y < h; ++y)
-                    for (int x = 0; x < w; ++x)
-                        out[static_cast<size_t>(y * w + x)] = cell[static_cast<size_t>(y % ph * pw + x % pw)];
-            }
-        if (!out.empty())
-            return out;
-    }
-    return out;
-}
-
-Val CellArena::pixelRelation(CellId c, SlotId s) const
-{
-    if (s == m_sPeriodColor) {
-        CellId grid = get(c, m_sSceneOwner).asRef();
-        auto index  = get(c, m_sIndex).asInt(-1);
-        if (grid == kNullCell || index < 0)
-            return Val::empty();
-        auto& rel = ensurePixelRelations(grid);
-        if (!rel.periodKnown) {
-            std::vector<int> g;
-            for (CellId px : rel.pixels)
-                g.push_back(static_cast<int>(get(px, m_sColor).asInt()));
-            int w           = rel.width;
-            rel.period      = w ? periodicPattern(g, w, static_cast<int>(g.size()) / w) : std::vector<int8_t> {};
-            rel.periodKnown = true;
+    auto& head = m_relationCaches[0];
+    CellId grid = kNullCell;
+    int64_t index = -1;
+    if (head && head->indexedPixels && head->sceneVersion == m_sceneVersion) {
+        const auto& pixels = head->frame->pixels;
+        auto offset = static_cast<size_t>(c - pixels.front());
+        if (offset < pixels.size() && pixels[offset] == c) {
+            grid = head->grid;
+            index = static_cast<int64_t>(offset);
         }
-        return static_cast<size_t>(index) < rel.period.size() ? Val::makeInt(rel.period[static_cast<size_t>(index)]) : Val::empty();
     }
-    auto ref   = std::find(m_sPixelRefs.begin(), m_sPixelRefs.end(), s);
-    auto color = std::find(m_sPixelColors.begin(), m_sPixelColors.end(), s);
-    if (ref == m_sPixelRefs.end() && color == m_sPixelColors.end()) {
-        auto link = std::find(m_sPixelLinks.begin(), m_sPixelLinks.end(), s);
-        return link == m_sPixelLinks.end() ? Val::empty() : pixelLink(c, static_cast<size_t>(link - m_sPixelLinks.begin()));
+    if (grid == kNullCell) {
+        grid = get(c, m_sSceneOwner).asRef();
+        index = get(c, m_sIndex).asInt(-1);
     }
-    CellId grid = get(c, m_sSceneOwner).asRef();
-    auto index  = get(c, m_sIndex).asInt(-1);
     if (grid == kNullCell || index < 0)
         return Val::empty();
-    auto& rel = ensurePixelRelations(grid);
-    if (static_cast<size_t>(index) >= rel.refs.size())
+    auto current = [&](const auto& r) { return r && r->grid == grid && r->sceneVersion == m_sceneVersion; };
+    if (current(m_relationCaches[1]))
+        std::swap(m_relationCaches[0], m_relationCaches[1]);
+    if (!current(m_relationCaches[0])) {
+        auto fresh          = std::make_shared<RelationCache>();
+        fresh->grid         = grid;
+        fresh->sceneVersion = m_sceneVersion;
+        fresh->frame        = relationFrame(grid, sourceOf(grid));
+        const auto& pixels = fresh->frame->pixels;
+        fresh->indexedPixels = !pixels.empty();
+        for (size_t i = 0; i < pixels.size(); ++i) {
+            auto px = static_cast<CellId>(pixels[i]);
+            if (get(px, m_sSceneOwner).asRef() != grid || get(px, m_sIndex).asInt(-1) != static_cast<int64_t>(i)) {
+                fresh->indexedPixels = false;
+                break;
+            }
+        }
+        fresh->columns.resize(relations::catalogue().size());
+        m_relationCaches[1] = std::exchange(m_relationCaches[0], std::move(fresh));
+    }
+    const auto& rel     = relations::catalogue()[relation];
+    static const auto colored = [] {
+        std::vector<char> v;
+        for (const auto& r : relations::catalogue())
+            v.push_back(relations::readsColor(*r.term));
+        return v;
+    }();
+    const RelationCache* cache = m_relationCaches[0].get();
+    const auto& entry          = cache->columns[relation];
+    bool fresh                 = entry.second && (!colored[relation] || entry.first == m_gridPixelEpoch);
+    if (!fresh) {
+        if (head.use_count() > 1)
+            head = std::make_shared<RelationCache>(*cache);
+        auto& next = head;
+        if (colored[relation] && (!next->colors || next->colorEpoch != m_gridPixelEpoch)) {
+            auto colors = std::make_shared<std::vector<int>>();
+            colors->reserve(next->frame->pixels.size());
+            for (int64_t px : next->frame->pixels)
+                colors->push_back(static_cast<int>(get(static_cast<CellId>(px), m_sColor).asInt()));
+            next->colors     = std::move(colors);
+            next->colorEpoch = m_gridPixelEpoch;
+        }
+        static const std::vector<int> kNoColors;
+        next->columns[relation] = { m_gridPixelEpoch, std::make_shared<const std::vector<int64_t>>(relations::evaluate(*rel.term, *next->frame, colored[relation] ? *next->colors : kNoColors)) };
+    }
+    const auto& column = *m_relationCaches[0]->columns[relation].second;
+    if (static_cast<size_t>(index) >= column.size() || column[static_cast<size_t>(index)] == relations::kNone)
         return Val::empty();
-    if (ref != m_sPixelRefs.end()) {
-        CellId target = rel.refs[static_cast<size_t>(index)][static_cast<size_t>(ref - m_sPixelRefs.begin())];
-        return target == kNullCell ? Val::empty() : Val::makeRef(target);
+    int64_t v = column[static_cast<size_t>(index)];
+    switch (rel.out) {
+    case relations::Out::Ref: return Val::makeRef(static_cast<CellId>(v));
+    case relations::Out::Int: return Val::makeInt(v);
+    default: return get(static_cast<CellId>(v), m_sColor);
     }
-    int w = rel.width, h = static_cast<int>(rel.pixels.size()) / w;
-    int x = static_cast<int>(index) % w, y = static_cast<int>(index) / w;
-    switch (color - m_sPixelColors.begin()) {
-    case 0: x = w - 1 - x; break;
-    case 1: y = h - 1 - y; break;
-    case 2: x = w - 1 - x, y = h - 1 - y; break;
-    case 3:
-        if (w != h)
-            return Val::empty();
-        std::swap(x, y);
-        break;
-    default:
-        x += kLookX[color - m_sPixelColors.begin() - 4];
-        y += kLookY[color - m_sPixelColors.begin() - 4];
-        if (x < 0 || y < 0 || x >= w || y >= h)
-            return Val::empty();
-    }
-    return get(rel.pixels[static_cast<size_t>(y * w + x)], m_sColor);
 }
 
 bool CellArena::has(CellId c, SlotId s) const
@@ -731,19 +568,8 @@ bool CellArena::has(CellId c, SlotId s) const
     for (const auto& e : record(c).slots) {
         if (e.slot == s) return !e.val.isEmpty();
     }
-    int bi = bridgeSlotIndex(s);
-    if (bi >= 0 && record(c).type == m_tPixel) {
-        CellId gridCell = get(c, m_sSceneOwner).asRef();
-        int idx         = static_cast<int>(get(c, m_sIndex).asInt(-1));
-        if (gridCell != kNullCell && idx >= 0) {
-            ensureBridgeCache(gridCell);
-            if (static_cast<size_t>(idx) < m_bridgeCache->slots.size()) {
-                return m_bridgeCache->slots[static_cast<size_t>(idx)][static_cast<size_t>(bi)] >= 0;
-            }
-        }
-    }
-    if (record(c).type == m_tPixel)
-        return !pixelRelation(c, s).isEmpty();
+    if (record(c).type == m_tPixel && s < m_relationOfSlot->size() && (*m_relationOfSlot)[s] >= 0)
+        return !relationValue(c, static_cast<size_t>((*m_relationOfSlot)[s])).isEmpty();
     return false;
 }
 
@@ -758,26 +584,33 @@ Val CellArena::get(CellId c, SlotId s) const
     for (const auto& e : record(c).slots) {
         if (e.slot == s) return e.val;
     }
-    int bi = bridgeSlotIndex(s);
-    if (bi >= 0 && record(c).type == m_tPixel) {
-        CellId gridCell = get(c, m_sSceneOwner).asRef();
-        int idx         = static_cast<int>(get(c, m_sIndex).asInt(-1));
-        if (gridCell != kNullCell && idx >= 0) {
-            ensureBridgeCache(gridCell);
-            if (static_cast<size_t>(idx) < m_bridgeCache->slots.size()) {
-                int8_t v = m_bridgeCache->slots[static_cast<size_t>(idx)][static_cast<size_t>(bi)];
-                if (v >= 0) return Val::makeInt(v);
-            }
-        }
-    }
-    if (record(c).type == m_tPixel)
-        return pixelRelation(c, s);
+    if (record(c).type == m_tPixel && s < m_relationOfSlot->size() && (*m_relationOfSlot)[s] >= 0)
+        return relationValue(c, static_cast<size_t>((*m_relationOfSlot)[s]));
     return Val::empty();
 }
 
 Val CellArena::get(CellId c, std::string_view slotName) const
 {
     return get(c, findSlot(slotName));
+}
+
+void CellArena::invalidateRelations(CellId c, SlotId s)
+{
+    if (s == m_sColor) {
+        if (record(c).type == m_tPixel) {
+            ++m_gridPixelEpoch;
+            m_perceptsStale = true;
+        }
+        return;
+    }
+    if (!m_relationCaches[0] && !m_relationCaches[1])
+        return;
+    const auto& key = slotName(s);
+    if (s == m_sPixels || s == m_sSource || s == m_sSceneOwner || s == m_sIndex || key == "owner" ||
+        key == "objects" || key == "holes" || key == "panels" || key == "bg" ||
+        key == "width" || key == "height" || key == "left" || key == "right" ||
+        key == "top" || key == "bottom")
+        m_relationCaches = {};
 }
 
 void CellArena::set(CellId c, SlotId s, Val v)
@@ -795,10 +628,7 @@ void CellArena::set(CellId c, SlotId s, Val v)
         m_journal.push_back(UndoEntry { UndoEntry::SlotChange, c, s, std::move(prev), true, {} });
     }
     auto& vec = mutableRecord(c).slots;
-    if (record(c).type == m_tPixel && s == m_sColor) {
-        ++m_gridPixelEpoch;
-        m_perceptsStale = true;
-    }
+    invalidateRelations(c, s);
     for (auto& e : vec) {
         if (e.slot == s) {
             e.val = std::move(v);
@@ -826,10 +656,7 @@ void CellArena::erase(CellId c, SlotId s)
         m_journal.push_back(UndoEntry { UndoEntry::SlotChange, c, s, std::move(prev), true, {} });
     }
     auto& vec = mutableRecord(c).slots;
-    if (record(c).type == m_tPixel && s == m_sColor) {
-        ++m_gridPixelEpoch;
-        m_perceptsStale = true;
-    }
+    invalidateRelations(c, s);
     vec.erase(std::remove_if(vec.begin(), vec.end(), [s](const SlotEntry& e) { return e.slot == s; }), vec.end());
     ++m_epoch;
 }

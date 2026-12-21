@@ -8,6 +8,9 @@
 
 ## Perceptual Cell Invalidation
 
+- Rollback restores the checkpoint's scene version, pixel epoch and percept validity. It discards speculative relation columns until the next read. Rolling back an inner checkpoint keeps the outer journal active.
+- Editing ownership, membership, geometry or background invalidates cached relation frames in the edited snapshot. Pixel color edits invalidate color-dependent columns.
+
 - `loadGrid(..., enrich = true)` and `enrichGridPercepts(...)` produce valid perceptual cells (`Object`, `Hole`, `Panel`, `Pair`) and set `perceptsValid() == true`.
 - In-place `Pixel.color` mutations increment `m_gridPixelEpoch` and set `perceptsValid() == false`. Existing `Object`/`Hole` cells remain readable as pre-mutation snapshots until a scene refresh (`refreshScene = true` or `loadGrid`).
 - Derived bridge slots (`bridgeColor`, `rowBridge`, `columnBridge`, `diagonalBridge`, `antiDiagonalBridge`) are computed lazily on demand and cached per `(gridCell, sceneVersion, gridPixelEpoch)`. They do not mutate `CellRecord.slots`, `mutationEpoch()`, `stateHash()`, or `structurallyEqual()`.
@@ -27,6 +30,10 @@
 
 - `REPEAT(maxSteps <= 0)` derives its upper bound from the active grid: `min(256, max(1, max(w, h) * 2 + 2))`. Positive `maxSteps` is an explicit bound.
 - `OverlayPanels(reduction, e1=transparentBg, e2=outputBg, overlap)` separates transparency (`e1`, `-1` = grid `bg`), output canvas fill (`e2`, `-1` = `transparentBg`), and multi-panel overlap precedence (`First`, `Last`, `ConflictFail`).
+
+## Search accounting
+
+The state budget applies per background and per refit. `background_attempts` counts full searches. Main states, candidates and induction counts span both backgrounds. Fold states and candidates are separate. Execution counters and timings include refits. Peak size and depth use maxima. LOPO decisions, errors and winning programs describe the selected background only.
 
 ## Kernel vs. Domain Adapters
 
